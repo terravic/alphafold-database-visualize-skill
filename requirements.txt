@@ -1,0 +1,4 @@
+# Optional dependencies for accelerated matrix operations and network requests.
+# The core scripts execute with zero dependencies using Python 3.8+ standard library.
+requests>=2.28.0
+numpy>=1.20.0
