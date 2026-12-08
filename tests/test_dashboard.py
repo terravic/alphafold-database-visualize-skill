@@ -9,7 +9,7 @@ import unittest
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SCRIPTS_DIR = REPO_ROOT / "scripts"
 sys.path.insert(0, str(SCRIPTS_DIR))
-from generate_dashboard import build_downstream_recommendation, generate_dashboard
+from generate_dashboard import build_downstream_recommendation, extract_secondary_structure, generate_dashboard
 
 
 class TestGenerateDashboard(unittest.TestCase):
@@ -150,6 +150,85 @@ class TestGenerateDashboard(unittest.TestCase):
 
         bad = subprocess.run([sys.executable, script, "-m", meta_p, "-p", "", "-o", out_html], capture_output=True, text=True)
         self.assertNotEqual(bad.returncode, 0)
+
+    def test_design_spec_tokens_typography_and_icon_only_theme_selector(self):
+        pdb_p = self.sample_dir / "AF-SYNTH01-F1-model_v4.pdb"
+        meta_p = self.sample_dir / "AF-SYNTH01-F1-metadata.json"
+        pae_p = self.sample_dir / "AF-SYNTH01-F1-predicted_aligned_error_v4.json"
+        out_html = self.out_dir / "design_check.html"
+
+        generate_dashboard(pdb_path=pdb_p, cif_path=None, metadata_path=meta_p, pae_path=pae_p, output_html_path=out_html)
+        html_text = out_html.read_text(encoding="utf-8")
+
+        # Typography per DESIGN.md (no Inter/Roboto)
+        for font in ("DM Sans", "Instrument Serif", "IBM Plex Mono", "tabular-nums"):
+            self.assertIn(font, html_text)
+        self.assertNotIn("Roboto", html_text)
+
+        # Light, Dark, and Semantic Data Visualization Hex Tokens
+        for token in (
+            "#FAFAF9", "#FFFFFF", "#E7E5E4", "#1C1917", "#787774",
+            "#0D0E11", "#16171D", "#292A30", "#ECE8E2", "#9A9895",
+            "#0D9488", "#D97706", "#4F46E5", "#059669", "#E11D48",
+        ):
+            self.assertIn(token, html_text)
+
+        # Three icon-only theme buttons (zero visible text inside each button)
+        for mode in ("light", "dark", "system"):
+            pattern = rf'<button[^>]*id="theme-btn-{mode}"[^>]*>(.*?)</button>'
+            match = re.search(pattern, html_text, re.S)
+            self.assertIsNotNone(match, f"Missing theme button for {mode}")
+            inner = match.group(1)
+            self.assertIn("<svg", inner)
+            visible_text = re.sub(r"<[^>]+>", "", inner).strip()
+            self.assertEqual(visible_text, "", f"Theme button {mode} must contain icon only, got {visible_text!r}")
+
+        # Real-time OS theme tracking + embedded system_theme fallback
+        self.assertIn("prefers-color-scheme: dark", html_text)
+        data_match = re.search(r'<script type="application/json" id="alphafold-data">(.*?)</script>', html_text, re.S)
+        payload = json.loads(data_match.group(1))
+        self.assertIn(payload["system_theme"], ("light", "dark"))
+
+        # 3D camera controls (Spin, Zoom In, Zoom Out, Reset View) and detail toggles
+        for control_id in (
+            'id="spin-btn"',
+            'id="zoom-in-btn"',
+            'id="zoom-out-btn"',
+            'id="reset-view-btn"',
+            'id="focus-select"',
+            'id="detail-sidechains-chk"',
+            'id="detail-surface-chk"',
+            'id="detail-labels-chk"',
+            'id="detail-dim-idr-chk"',
+            'id="pae-zoom-in-btn"',
+            'id="pae-zoom-out-btn"',
+            'id="pae-zoom-reset-btn"',
+            'id="overlay-pae-grid-chk"',
+        ):
+            self.assertIn(control_id, html_text)
+
+        # Rich 3D style & chemistry color options and 2D quantitative axis labels
+        for marker in ("cartoon_sidechains", "ball_stick", "chemistry", "Aligned Residue", "Scored Residue", "Residue Position"):
+            self.assertIn(marker, html_text)
+
+        # Secondary structure payload embedded & applied to 3Dmol + shaded 3D Canvas
+        self.assertIn("secondary_structure", payload)
+        self.assertEqual(len(payload["secondary_structure"]), payload["sequence_length"])
+        self.assertIn("applySecondaryStructureToModel", html_text)
+        self.assertIn("drawShadedSphere", html_text)
+
+    def test_extract_secondary_structure_from_cif_struct_conf(self):
+        sample_cif = (
+            "loop_\n"
+            "_struct_conf.conf_type_id\n"
+            "_struct_conf.beg_label_seq_id\n"
+            "_struct_conf.end_label_seq_id\n"
+            "HELX_P 2 5\n"
+            "STRN 7 9\n"
+            "#\n"
+        )
+        ss = extract_secondary_structure("", sample_cif, seq_len=10, residue_start=1)
+        self.assertEqual(ss, "chhhhcsssc")
 
 
 if __name__ == "__main__":

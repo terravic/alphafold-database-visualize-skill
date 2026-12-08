@@ -190,6 +190,7 @@ alphafold-database-visualize-skill/
 ├── README.md                                 # Project documentation and non-technical user guide
 ├── LICENSE                                   # Apache License, Version 2.0
 ├── requirements.txt                          # Dependency notes (zero third-party runtime dependencies)
+├── dashboard.html                            # Pre-generated example standalone HTML dashboard (AF-P04637-F1, human TP53)
 ├── assets/
 │   └── alphafold_skill_overview.jpg          # Workflow diagram and dashboard interface visual
 ├── scripts/
