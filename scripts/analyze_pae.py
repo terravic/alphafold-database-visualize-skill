@@ -10,10 +10,54 @@ inter-domain flexibility, and provides structural conclusions for downstream mod
 import argparse
 import json
 import math
-import os
 import pathlib
 import sys
 from typing import Any, Dict, List, Optional, Tuple
+
+
+def _configure_stdio() -> None:
+    """Avoid UnicodeEncodeError on ASCII or legacy Windows console encodings."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(errors="replace")
+            except Exception:
+                pass
+
+
+def _is_finite_number(val: Any) -> bool:
+    return not isinstance(val, bool) and isinstance(val, (int, float)) and math.isfinite(val)
+
+
+def _is_positive_int(val: Any) -> bool:
+    return not isinstance(val, bool) and isinstance(val, int) and val >= 1
+
+
+def _parse_max_pae(raw: Any, default: float = 31.75) -> float:
+    if raw is None:
+        return default
+    if not _is_finite_number(raw):
+        raise ValueError(f"Invalid max_predicted_aligned_error value: {raw!r}")
+    return float(raw)
+
+
+def _validate_pae_matrix(matrix: Any, source: Any) -> List[List[float]]:
+    if not isinstance(matrix, list) or len(matrix) == 0:
+        raise ValueError(f"PAE matrix must be a non-empty 2D list in {source}")
+    n = len(matrix)
+    validated: List[List[float]] = []
+    for row_idx, row in enumerate(matrix):
+        if not isinstance(row, list) or len(row) != n:
+            raise ValueError(
+                f"PAE matrix must be a square {n}x{n} list in {source} (row {row_idx} invalid)"
+            )
+        out_row: List[float] = []
+        for val in row:
+            if not _is_finite_number(val):
+                raise ValueError(f"Non-finite PAE value {val!r} in {source}")
+            out_row.append(float(val))
+        validated.append(out_row)
+    return validated
 
 
 def parse_pae_file(pae_path: pathlib.Path) -> Tuple[List[List[float]], float]:
@@ -25,26 +69,33 @@ def parse_pae_file(pae_path: pathlib.Path) -> Tuple[List[List[float]], float]:
     if not pae_path.exists():
         raise FileNotFoundError(f"PAE file not found: {pae_path}")
 
-    data = json.loads(pae_path.read_text(encoding="utf-8"))
-    
-    # Format 1: list of dicts (AFDB v4 standard)
+    data = json.loads(pae_path.read_text(encoding="utf-8-sig"))
+
+    # Format 1: list of dicts (AFDB v4 standard or list-wrapped v1/v2)
     if isinstance(data, list) and len(data) > 0:
         item = data[0]
+        if not isinstance(item, dict):
+            raise ValueError(f"Expected PAE JSON object in {pae_path}, got {type(item).__name__}")
         if "predicted_aligned_error" in item:
-            matrix = item["predicted_aligned_error"]
-            max_pae = float(item.get("max_predicted_aligned_error", 31.75))
+            matrix = _validate_pae_matrix(item["predicted_aligned_error"], pae_path)
+            max_pae = _parse_max_pae(item.get("max_predicted_aligned_error"))
             return matrix, max_pae
-        elif "distance" in item or ("residue1" in item and "residue2" in item):
-            # Flattened list of residue triplets
+        if (
+            isinstance(item.get("residue1"), list)
+            and isinstance(item.get("residue2"), list)
+            and isinstance(item.get("distance"), list)
+        ):
+            return parse_flattened_pae_dict(item)
+        if "distance" in item or ("residue1" in item and "residue2" in item):
             return parse_flattened_pae_list(data)
 
     # Format 2: single dict
     if isinstance(data, dict):
         if "predicted_aligned_error" in data:
-            matrix = data["predicted_aligned_error"]
-            max_pae = float(data.get("max_predicted_aligned_error", 31.75))
+            matrix = _validate_pae_matrix(data["predicted_aligned_error"], pae_path)
+            max_pae = _parse_max_pae(data.get("max_predicted_aligned_error"))
             return matrix, max_pae
-        elif "residue1" in data and "residue2" in data and "distance" in data:
+        if "residue1" in data and "residue2" in data and "distance" in data:
             return parse_flattened_pae_dict(data)
 
     raise ValueError(f"Unrecognized PAE JSON schema in {pae_path}")
@@ -52,31 +103,66 @@ def parse_pae_file(pae_path: pathlib.Path) -> Tuple[List[List[float]], float]:
 
 def parse_flattened_pae_dict(data: Dict[str, Any]) -> Tuple[List[List[float]], float]:
     """Parse flattened dictionary with parallel arrays residue1, residue2, distance."""
-    r1 = data["residue1"]
-    r2 = data["residue2"]
-    dist = data["distance"]
-    n = max(max(r1), max(r2))
-    matrix = [[0.0] * n for _ in range(n)]
+    r1 = data.get("residue1")
+    r2 = data.get("residue2")
+    dist = data.get("distance")
+    if not (isinstance(r1, list) and isinstance(r2, list) and isinstance(dist, list)):
+        raise ValueError("Flattened PAE dict requires list fields 'residue1', 'residue2', and 'distance'.")
+    if not r1 or len(r1) != len(r2) or len(r1) != len(dist):
+        raise ValueError("Flattened PAE arrays 'residue1', 'residue2', and 'distance' must be non-empty and equal length.")
+
+    max_r = 0
+    max_dist = 0.0
+    for i, j, d in zip(r1, r2, dist):
+        if not (_is_positive_int(i) and _is_positive_int(j)):
+            raise ValueError(f"PAE residue indices must be integers >= 1, got ({i!r}, {j!r}).")
+        if not _is_finite_number(d):
+            raise ValueError(f"PAE distance must be a finite number, got {d!r}.")
+        if i > max_r:
+            max_r = i
+        if j > max_r:
+            max_r = j
+        if float(d) > max_dist:
+            max_dist = float(d)
+
+    matrix = [[0.0] * max_r for _ in range(max_r)]
     for i, j, d in zip(r1, r2, dist):
         matrix[i - 1][j - 1] = float(d)
-    max_pae = float(data.get("max_predicted_aligned_error", max(dist) if dist else 31.75))
+
+    default_max = max_dist if max_dist > 0 else 31.75
+    max_pae = _parse_max_pae(data.get("max_predicted_aligned_error"), default=default_max)
     return matrix, max_pae
 
 
 def parse_flattened_pae_list(data: List[Dict[str, Any]]) -> Tuple[List[List[float]], float]:
     """Parse list of dictionaries with residue1, residue2, distance keys."""
+    if not data:
+        raise ValueError("Empty PAE triplet list provided.")
     max_r = 0
-    for item in data:
-        max_r = max(max_r, item.get("residue1", 0), item.get("residue2", 0))
-    matrix = [[0.0] * max_r for _ in range(max_r)]
+    triplets: List[Tuple[int, int, float]] = []
     max_dist = 0.0
     for item in data:
-        i = item["residue1"] - 1
-        j = item["residue2"] - 1
-        d = float(item.get("distance", 0.0))
-        matrix[i][j] = d
-        if d > max_dist:
-            max_dist = d
+        if not isinstance(item, dict):
+            raise ValueError(f"Expected dict entry in PAE triplet list, got {type(item).__name__}")
+        r1 = item.get("residue1")
+        r2 = item.get("residue2")
+        d = item.get("distance", 0.0)
+        if not (_is_positive_int(r1) and _is_positive_int(r2)):
+            raise ValueError(f"PAE residue indices must be integers >= 1, got ({r1!r}, {r2!r}).")
+        if not _is_finite_number(d):
+            raise ValueError(f"PAE distance must be a finite number, got {d!r}.")
+        df = float(d)
+        triplets.append((r1, r2, df))
+        if r1 > max_r:
+            max_r = r1
+        if r2 > max_r:
+            max_r = r2
+        if df > max_dist:
+            max_dist = df
+
+    matrix = [[0.0] * max_r for _ in range(max_r)]
+    for r1, r2, df in triplets:
+        matrix[r1 - 1][r2 - 1] = df
     return matrix, max_dist if max_dist > 0 else 31.75
 
 
@@ -90,6 +176,8 @@ def detect_domain_boundaries(
     Segment sequence into rigid domains using sliding-window diagonal PAE heuristic.
     """
     n = len(matrix)
+    if n == 0:
+        return [], []
     if n < min_domain_size:
         # Too short for multi-domain segmentation
         mean_intra = sum(sum(row) for row in matrix) / (n * n) if n > 0 else 0.0
@@ -240,7 +328,7 @@ def analyze_pae_matrix(pae_path: pathlib.Path) -> Dict[str, Any]:
         d = domains[0]
         conclusion = (
             f"The protein behaves as a single coherent rigid unit spanning residues {d['start_res']}-{d['end_res']} "
-            f"with high internal alignment certainty (mean intra-domain PAE: {d['mean_intra_pae']:.1f} Å)."
+            f"with high internal alignment certainty (mean intra-domain PAE: {d['mean_intra_pae']:.1f} A)."
         )
     else:
         flexible_pairs = [p for p in inter_flex if "Flexible" in p["flexibility_status"]]
@@ -271,6 +359,7 @@ def analyze_pae_matrix(pae_path: pathlib.Path) -> Dict[str, Any]:
 
 
 def main():
+    _configure_stdio()
     parser = argparse.ArgumentParser(
         description="Analyze AlphaFold Predicted Aligned Error (PAE) matrix and domain boundaries."
     )
@@ -278,6 +367,10 @@ def main():
     parser.add_argument("--json-out", type=str, default=None, help="Optional path to write analysis JSON")
 
     args = parser.parse_args()
+    if not args.pae_file.strip():
+        parser.error("pae_file must be a non-empty file path.")
+    if args.json_out is not None and not args.json_out.strip():
+        parser.error("--json-out must be a non-empty file path when specified.")
 
     try:
         pae_path = pathlib.Path(args.pae_file)
@@ -295,7 +388,7 @@ def main():
             for d in res["detected_domains"]:
                 print(
                     f"  [{d['domain_id']}] Residues {d['start_res']:4d} - {d['end_res']:4d} "
-                    f"({d['length']:3d} aa) | Mean Intra-PAE: {d['mean_intra_pae']:4.1f} Å | {d['status']}"
+                    f"({d['length']:3d} aa) | Mean Intra-PAE: {d['mean_intra_pae']:4.1f} A | {d['status']}"
                 )
         else:
             print("  None detected (no rigid domain blocks found).")
@@ -304,7 +397,7 @@ def main():
             print("-" * 72)
             print("Inter-Domain Flexibility Analysis:")
             for f in res["inter_domain_flexibility"]:
-                print(f"  - Pair {f['domain_pair']} {f['residue_spans']}: Mean PAE = {f['mean_inter_pae']:4.1f} Å")
+                print(f"  - Pair {f['domain_pair']} {f['residue_spans']}: Mean PAE = {f['mean_inter_pae']:4.1f} A")
                 print(f"    Assessment:     {f['flexibility_status']}")
                 print(f"    Recommendation: {f['recommendation']}")
 
@@ -317,10 +410,12 @@ def main():
                 print(w)
         print("=" * 72)
 
-        if args.json_out:
+        if args.json_out is not None:
             # Exclude full NxN matrix from summary JSON to keep it lightweight
             summary_dict = {k: v for k, v in res.items() if k != "matrix"}
-            pathlib.Path(args.json_out).write_text(json.dumps(summary_dict, indent=2), encoding="utf-8")
+            json_out_path = pathlib.Path(args.json_out)
+            json_out_path.parent.mkdir(parents=True, exist_ok=True)
+            json_out_path.write_text(json.dumps(summary_dict, indent=2), encoding="utf-8")
 
     except Exception as err:
         print(f"Error: {err}", file=sys.stderr)

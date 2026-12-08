@@ -39,8 +39,6 @@ yarn-error.log*
 *.avro
 
 tmp/
-test_output/
-output/
 
 # --- OS / editor ---
 .DS_Store

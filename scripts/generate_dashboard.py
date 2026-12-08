@@ -9,23 +9,88 @@ and downstream modeling recommendations.
 """
 
 import argparse
+import html
 import json
-import os
 import pathlib
+import re
 import sys
 from typing import Any, Dict, List, Optional
 
 # Import local analysis helpers
 try:
-    from fetch_structure import fetch_alphafold_data
     from analyze_plddt import extract_plddt, analyze_plddt_scores
     from analyze_pae import analyze_pae_matrix
 except ImportError:
     script_dir = pathlib.Path(__file__).resolve().parent
     sys.path.insert(0, str(script_dir))
-    from fetch_structure import fetch_alphafold_data
     from analyze_plddt import extract_plddt, analyze_plddt_scores
     from analyze_pae import analyze_pae_matrix
+
+MAX_PAE_DISPLAY_DIM = 400
+
+
+def _configure_stdio() -> None:
+    """Avoid UnicodeEncodeError on ASCII or legacy Windows console encodings."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(errors="replace")
+            except Exception:
+                pass
+
+
+def _escape_json_for_script(value: Any) -> str:
+    """Serialize JSON safely for embedding inside an HTML <script> tag."""
+    return (
+        json.dumps(value)
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
+
+
+def _downsample_pae_matrix(matrix: List[List[float]], max_dim: int = MAX_PAE_DISPLAY_DIM) -> List[List[float]]:
+    """Downsample oversized NxN PAE matrices to keep standalone HTML responsive."""
+    n = len(matrix)
+    if n <= max_dim or n == 0:
+        return matrix
+    indices = [int(i * n / max_dim) for i in range(max_dim)]
+    return [[round(matrix[r][c], 2) for c in indices] for r in indices]
+
+
+def build_downstream_recommendation(plddt_res: Dict[str, Any], pae_res: Dict[str, Any]) -> str:
+    """Synthesize consistent downstream modeling guidance from pLDDT and PAE results."""
+    pae_unavailable = pae_res.get("overall_pae_status") == "PAE Data Unavailable"
+    if plddt_res["classification"] == "Highly Intrinsically Disordered" or (
+        pae_res["domain_count"] == 0 and not pae_unavailable
+    ):
+        return (
+            "The protein lacks confirmed rigid domain packing or is largely disordered. "
+            "Whole-protein structural alignment (Foldseek) and global docking are not recommended. "
+            "Restrict any downstream analysis strictly to verified rigid domain spans if present."
+        )
+    if pae_unavailable:
+        return (
+            "PAE matrix is unavailable; assess domain packing cautiously using per-residue pLDDT "
+            "confidence profiles before running whole-protein Foldseek alignment or molecular docking."
+        )
+    if pae_res["domain_count"] > 1 and "Flexible" in pae_res["overall_pae_status"]:
+        return (
+            f"Multi-domain structure with {pae_res['domain_count']} rigid domains separated by flexible linkers. "
+            "Perform Foldseek searches and binding site docking on individual domains independently, as their "
+            "relative orientation is dynamic."
+        )
+    if plddt_res["classification"] != "Well-Folded / Highly Structured":
+        return (
+            "Mixed architecture containing structured core(s) alongside flexible or disordered regions. "
+            "Restrict Foldseek searches and ligand docking to confirmed rigid domain spans."
+        )
+    return (
+        "Well-folded structure with confident rigid packing. Suitable for full-length "
+        "Foldseek homolog searches, pocket detection, and molecular docking."
+    )
 
 
 HTML_TEMPLATE = """<!DOCTYPE html>
@@ -34,7 +99,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>AlphaFold Structure Dashboard - __PROTEIN_NAME__ (__ENTRY_ID__)</title>
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/3Dmol/2.4.2/3Dmol-min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/3Dmol/2.4.2/3Dmol-min.js" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
   <style>
     :root {
       --bg-main: #0f172a;
@@ -338,7 +403,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         </div>
 
         <div class="legend-bar">
-          <div class="legend-item"><div class="legend-color" style="background:#0053d6;"></div> Very High (&gt;90)</div>
+          <div class="legend-item"><div class="legend-color" style="background:#0053d6;"></div> Very High (&ge;90)</div>
           <div class="legend-item"><div class="legend-color" style="background:#65cbf3;"></div> Confident (70-90)</div>
           <div class="legend-item"><div class="legend-color" style="background:#ffdb13;"></div> Low (50-70)</div>
           <div class="legend-item"><div class="legend-color" style="background:#ff7d45;"></div> Very Low (&lt;50 / IDR)</div>
@@ -385,7 +450,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         <div class="metrics-row" style="margin-top: 14px;">
           <div class="metric-box">
             <div class="metric-val">__PCT_VHIGH__%</div>
-            <div class="metric-lbl">Very High (&gt;90)</div>
+            <div class="metric-lbl">Very High (&ge;90)</div>
           </div>
           <div class="metric-box">
             <div class="metric-val">__PCT_CONF__%</div>
@@ -437,39 +502,62 @@ HTML_TEMPLATE = """<!DOCTYPE html>
   </div>
 
   <!-- Embedded Data Payload -->
-  <script type="text/plain" id="structure-pdb">__PDB_DATA__</script>
+  <script type="application/json" id="structure-pdb">__PDB_DATA__</script>
   <script type="application/json" id="alphafold-data">__DATA_JSON__</script>
 
   <!-- Client-Side Dashboard Logic -->
   <script>
     const AF_DATA = JSON.parse(document.getElementById('alphafold-data').textContent);
-    const PDB_TEXT = document.getElementById('structure-pdb').textContent.trim();
-    
+    const STRUCTURE_TEXT = (JSON.parse(document.getElementById('structure-pdb').textContent) || '').trim();
+
     let glViewer = null;
     let isSpinning = false;
     const domainColors = ['#38bdf8', '#4ade80', '#c084fc', '#fb923c', '#f472b6', '#a3e635'];
 
+    function showViewerFallback(message) {
+      const container = document.getElementById('viewer-container');
+      container.textContent = '';
+      const msg = document.createElement('div');
+      msg.style.padding = '20px';
+      msg.style.color = '#94a3b8';
+      msg.style.fontSize = '0.85rem';
+      msg.textContent = message;
+      container.appendChild(msg);
+    }
+
     function initViewer() {
       const container = document.getElementById('viewer-container');
-      glViewer = $3Dmol.createViewer(container, { backgroundColor: '#050811' });
-      
-      if (PDB_TEXT.length > 0) {
-        glViewer.addModel(PDB_TEXT, 'pdb');
+      if (typeof $3Dmol === 'undefined') {
+        showViewerFallback('3D viewer unavailable offline (3Dmol.js failed to load). PAE heatmap, pLDDT profile, and domain table remain active.');
+        return;
       }
-      updateViewerStyle();
-      glViewer.zoomTo();
-      glViewer.render();
+      if (!STRUCTURE_TEXT) {
+        showViewerFallback('No 3D structure coordinates were embedded for this entry.');
+        return;
+      }
+      try {
+        glViewer = $3Dmol.createViewer(container, { backgroundColor: '#050811' });
+        glViewer.addModel(STRUCTURE_TEXT, AF_DATA.structure_format || 'pdb');
+        updateViewerStyle();
+        glViewer.zoomTo();
+        glViewer.render();
 
-      // Hover handling
-      glViewer.setHoverable({}, true, function(atom, viewer, event, container) {
-        if (!atom) return;
-        const resNo = atom.resi;
-        const plddt = AF_DATA.plddt_scores[resNo - 1] || atom.b;
-        const domain = getDomainForResidue(resNo);
-        document.getElementById('hover-info').innerText = 'Residue ' + atom.resn + ' ' + resNo + ' | pLDDT: ' + plddt.toFixed(1) + ' | Domain: ' + domain;
-      }, function(atom, viewer) {
-        document.getElementById('hover-info').innerText = 'Hover over residues';
-      });
+        // Hover handling
+        glViewer.setHoverable({}, true, function(atom, viewer, event, container) {
+          if (!atom) return;
+          const resNo = atom.resi;
+          const resIdx = resNo - (AF_DATA.residue_start || 1);
+          const scoreVal = (resIdx >= 0 && resIdx < AF_DATA.plddt_scores.length) ? AF_DATA.plddt_scores[resIdx] : undefined;
+          const plddt = (typeof scoreVal === 'number') ? scoreVal : atom.b;
+          const domain = getDomainForResidue(resNo);
+          document.getElementById('hover-info').textContent = 'Residue ' + atom.resn + ' ' + resNo + ' | pLDDT: ' + Number(plddt).toFixed(1) + ' | Domain: ' + domain;
+        }, function(atom, viewer) {
+          document.getElementById('hover-info').textContent = 'Hover over residues';
+        });
+      } catch (err) {
+        glViewer = null;
+        showViewerFallback('3D viewer failed to initialize: ' + (err && err.message ? err.message : String(err)));
+      }
     }
 
     function getDomainForResidue(resNo) {
@@ -481,6 +569,16 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         }
       }
       return 'Linker / Disordered';
+    }
+
+    function buildStyleSpec(styleType, colorSpec) {
+      if (styleType === 'stick') {
+        return { stick: Object.assign({ radius: 0.25 }, colorSpec) };
+      }
+      if (styleType === 'sphere') {
+        return { sphere: Object.assign({ radius: 0.8 }, colorSpec) };
+      }
+      return { cartoon: colorSpec };
     }
 
     function updateViewerStyle() {
@@ -499,33 +597,34 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           if (b >= 50) return '#ffdb13';
           return '#ff7d45';
         };
-        if (styleType === 'cartoon') {
-          glViewer.setStyle({}, { cartoon: { colorfunc: colorByPlddt } });
-        } else if (styleType === 'surface') {
-          glViewer.setStyle({}, { cartoon: { colorfunc: colorByPlddt } });
+        const spec = { colorfunc: colorByPlddt };
+        glViewer.setStyle({}, buildStyleSpec(styleType, spec));
+        if (styleType === 'surface') {
           glViewer.addSurface($3Dmol.SurfaceType.MS, { opacity: 0.5, colorfunc: colorByPlddt });
-        } else if (styleType === 'stick') {
-          glViewer.setStyle({}, { stick: { colorfunc: colorByPlddt, radius: 0.25 } });
-        } else if (styleType === 'sphere') {
-          glViewer.setStyle({}, { sphere: { colorfunc: colorByPlddt, radius: 0.8 } });
         }
       } else if (colorScheme === 'domain') {
-        glViewer.setStyle({}, { cartoon: { color: '#64748b' } });
+        glViewer.setStyle({}, buildStyleSpec(styleType, { color: '#64748b' }));
         if (AF_DATA.domains) {
           AF_DATA.domains.forEach(function(d, idx) {
             const col = domainColors[idx % domainColors.length];
             const resRange = [];
             for (let r = d.start_res; r <= d.end_res; r++) { resRange.push(r); }
-            glViewer.setStyle({ resi: resRange }, { cartoon: { color: col } });
+            glViewer.setStyle({ resi: resRange }, buildStyleSpec(styleType, { color: col }));
           });
         }
         if (styleType === 'surface') {
           glViewer.addSurface($3Dmol.SurfaceType.MS, { opacity: 0.45, color: 'white' });
         }
       } else if (colorScheme === 'spectrum') {
-        glViewer.setStyle({}, { cartoon: { color: 'spectrum' } });
+        glViewer.setStyle({}, buildStyleSpec(styleType, { color: 'spectrum' }));
+        if (styleType === 'surface') {
+          glViewer.addSurface($3Dmol.SurfaceType.MS, { opacity: 0.45, color: 'spectrum' });
+        }
       } else if (colorScheme === 'ss') {
-        glViewer.setStyle({}, { cartoon: { color: 'ssPyMol' } });
+        glViewer.setStyle({}, buildStyleSpec(styleType, { color: 'ssPyMol' }));
+        if (styleType === 'surface') {
+          glViewer.addSurface($3Dmol.SurfaceType.MS, { opacity: 0.45, color: 'ssPyMol' });
+        }
       }
 
       glViewer.render();
@@ -535,7 +634,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       if (!glViewer) return;
       isSpinning = !isSpinning;
       glViewer.spin(isSpinning ? 'y' : false, 1.0);
-      document.getElementById('spin-btn').innerText = isSpinning ? 'Stop Spin' : 'Auto-Spin';
+      document.getElementById('spin-btn').textContent = isSpinning ? 'Stop Spin' : 'Auto-Spin';
     }
 
     function resetView() {
@@ -544,72 +643,91 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       glViewer.render();
     }
 
-    // Draw PAE Heatmap
+    // Draw PAE Heatmap using ImageData for constant-time rendering on large proteins
     function drawHeatmap() {
       const canvas = document.getElementById('pae-canvas');
       const ctx = canvas.getContext('2d');
       const matrix = AF_DATA.pae_matrix;
-      if (!matrix || matrix.length === 0) return;
-      const n = matrix.length;
-
       const size = canvas.width;
-      const step = size / n;
       ctx.clearRect(0, 0, size, size);
 
-      for (let i = 0; i < n; i++) {
-        for (let j = 0; j < n; j++) {
-          const val = Math.min(31.75, Math.max(0.0, matrix[i][j]));
+      if (!matrix || matrix.length === 0) {
+        ctx.fillStyle = '#94a3b8';
+        ctx.font = '14px sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('PAE matrix unavailable', size / 2, size / 2);
+        return;
+      }
+
+      const n = matrix.length;
+      const imgData = ctx.createImageData(size, size);
+      const pixels = imgData.data;
+
+      for (let py = 0; py < size; py++) {
+        const mi = Math.min(n - 1, Math.floor((py * n) / size));
+        const row = matrix[mi];
+        for (let px = 0; px < size; px++) {
+          const mj = Math.min(n - 1, Math.floor((px * n) / size));
+          const val = Math.min(31.75, Math.max(0.0, row[mj]));
           let r, g, b;
           if (val <= 15.0) {
             const t = val / 15.0;
-            r = Math.round(0 + (161 - 0) * t);
-            g = Math.round(90 + (217 - 90) * t);
-            b = Math.round(50 + (155 - 50) * t);
+            r = Math.round(161 * t);
+            g = Math.round(90 + 127 * t);
+            b = Math.round(50 + 105 * t);
           } else {
             const t = (val - 15.0) / 16.75;
-            r = Math.round(161 + (255 - 161) * t);
-            g = Math.round(217 + (255 - 217) * t);
-            b = Math.round(155 + (255 - 155) * t);
+            r = Math.round(161 + 94 * t);
+            g = Math.round(217 + 38 * t);
+            b = Math.round(155 + 100 * t);
           }
-          ctx.fillStyle = 'rgb(' + r + ',' + g + ',' + b + ')';
-          ctx.fillRect(j * step, i * step, Math.ceil(step), Math.ceil(step));
+          const idx = (py * size + px) * 4;
+          pixels[idx] = r;
+          pixels[idx + 1] = g;
+          pixels[idx + 2] = b;
+          pixels[idx + 3] = 255;
         }
       }
+      ctx.putImageData(imgData, 0, 0);
 
       const showBoxes = document.getElementById('overlay-domains-chk').checked;
+      const origLen = AF_DATA.pae_orig_length || n;
+      const boxStep = size / origLen;
       if (showBoxes && AF_DATA.domains) {
         ctx.lineWidth = 2;
         AF_DATA.domains.forEach(function(d, idx) {
-          const x = (d.start_res - 1) * step;
-          const y = (d.start_res - 1) * step;
-          const w = (d.end_res - d.start_res + 1) * step;
-          const h = w;
+          const x = (d.start_res - 1) * boxStep;
+          const y = (d.start_res - 1) * boxStep;
+          const w = (d.end_res - d.start_res + 1) * boxStep;
           ctx.strokeStyle = domainColors[idx % domainColors.length];
-          ctx.strokeRect(x, y, w, h);
+          ctx.strokeRect(x, y, w, w);
         });
       }
     }
 
     const paeCanvas = document.getElementById('pae-canvas');
     paeCanvas.addEventListener('mousemove', function(e) {
+      const matrix = AF_DATA.pae_matrix;
+      if (!matrix || matrix.length === 0) return;
       const rect = paeCanvas.getBoundingClientRect();
-      const scaleX = paeCanvas.width / rect.width;
-      const scaleY = paeCanvas.height / rect.height;
-      const x = (e.clientX - rect.left) * scaleX;
-      const y = (e.clientY - rect.top) * scaleY;
-      const n = AF_DATA.pae_matrix.length;
-      const step = paeCanvas.width / n;
+      if (rect.width <= 0 || rect.height <= 0) return;
+      const fracX = Math.min(0.999999, Math.max(0, (e.clientX - rect.left) / rect.width));
+      const fracY = Math.min(0.999999, Math.max(0, (e.clientY - rect.top) / rect.height));
+      const n = matrix.length;
+      const origLen = AF_DATA.pae_orig_length || n;
 
-      const resX = Math.min(n, Math.max(1, Math.floor(x / step) + 1));
-      const resY = Math.min(n, Math.max(1, Math.floor(y / step) + 1));
-      const err = AF_DATA.pae_matrix[resY - 1][resX - 1];
+      const matX = Math.min(n - 1, Math.floor(fracX * n));
+      const matY = Math.min(n - 1, Math.floor(fracY * n));
+      const resX = Math.min(origLen, Math.floor(fracX * origLen) + 1);
+      const resY = Math.min(origLen, Math.floor(fracY * origLen) + 1);
+      const err = matrix[matY][matX];
 
-      document.getElementById('pae-info').innerText = 
+      document.getElementById('pae-info').textContent =
         'Residue ' + resY + ' (Scored) vs Residue ' + resX + ' (Aligned): PAE = ' + err.toFixed(1) + ' Å';
     });
 
     paeCanvas.addEventListener('mouseleave', function() {
-      document.getElementById('pae-info').innerText = 'Hover over matrix to inspect residue alignment error';
+      document.getElementById('pae-info').textContent = 'Hover over matrix to inspect residue alignment error';
     });
 
     function drawPlddtChart() {
@@ -617,7 +735,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const rect = canvas.getBoundingClientRect();
       canvas.width = rect.width || 480;
       const ctx = canvas.getContext('2d');
-      const scores = AF_DATA.plddt_scores;
+      const scores = AF_DATA.plddt_scores || [];
       const n = scores.length;
       const w = canvas.width;
       const h = canvas.height;
@@ -654,6 +772,17 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         ctx.fillText(String(val), 4, y + 3);
       });
 
+      if (n === 0) return;
+      if (n === 1) {
+        const x = pad + (w - 2 * pad) / 2;
+        const y = getY(scores[0]);
+        ctx.fillStyle = '#38bdf8';
+        ctx.beginPath();
+        ctx.arc(x, y, 4, 0, Math.PI * 2);
+        ctx.fill();
+        return;
+      }
+
       ctx.beginPath();
       ctx.strokeStyle = '#38bdf8';
       ctx.lineWidth = 2;
@@ -668,39 +797,74 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     const plddtCanvas = document.getElementById('plddt-canvas');
     plddtCanvas.addEventListener('mousemove', function(e) {
+      const scores = AF_DATA.plddt_scores || [];
+      const n = scores.length;
+      if (n === 0) return;
       const rect = plddtCanvas.getBoundingClientRect();
-      const x = e.clientX - rect.left;
+      if (rect.width <= 0) return;
+      const x = (e.clientX - rect.left) * (plddtCanvas.width / rect.width);
       const pad = 24;
       const plotW = plddtCanvas.width - 2 * pad;
-      const n = AF_DATA.plddt_scores.length;
 
-      if (x >= pad && x <= plddtCanvas.width - pad) {
-        const resIdx = Math.round(((x - pad) / plotW) * (n - 1));
-        const resNo = resIdx + 1;
-        const val = AF_DATA.plddt_scores[resIdx];
-        document.getElementById('plddt-hover-text').innerText = 'Residue: ' + resNo + ' | pLDDT: ' + val.toFixed(1);
+      if (plotW > 0 && x >= pad && x <= plddtCanvas.width - pad) {
+        const resIdx = n === 1 ? 0 : Math.min(n - 1, Math.max(0, Math.round(((x - pad) / plotW) * (n - 1))));
+        const resNo = resIdx + (AF_DATA.residue_start || 1);
+        const val = scores[resIdx];
+        document.getElementById('plddt-hover-text').textContent = 'Residue: ' + resNo + ' | pLDDT: ' + val.toFixed(1);
       }
     });
 
     plddtCanvas.addEventListener('mouseleave', function() {
-      document.getElementById('plddt-hover-text').innerText = 'Residue: --';
+      document.getElementById('plddt-hover-text').textContent = 'Residue: --';
     });
 
     function populateDomainsTable() {
       const tbody = document.getElementById('domains-table-body');
-      tbody.innerHTML = '';
+      tbody.textContent = '';
       if (!AF_DATA.domains || AF_DATA.domains.length === 0) {
-        tbody.innerHTML = '<tr><td colspan="6" style="text-align:center; color:#94a3b8;">No rigid domain boundaries detected (unstructured or continuous disorder).</td></tr>';
+        const tr = document.createElement('tr');
+        const td = document.createElement('td');
+        td.colSpan = 6;
+        td.style.textAlign = 'center';
+        td.style.color = '#94a3b8';
+        td.textContent = 'No rigid domain boundaries detected (unstructured or continuous disorder).';
+        tr.appendChild(td);
+        tbody.appendChild(tr);
         return;
       }
       AF_DATA.domains.forEach(function(d) {
         const tr = document.createElement('tr');
-        tr.innerHTML = '<td><strong>' + d.domain_id + '</strong></td>' +
-          '<td>' + d.start_res + ' - ' + d.end_res + '</td>' +
-          '<td>' + d.length + ' aa</td>' +
-          '<td>' + d.mean_plddt.toFixed(1) + '</td>' +
-          '<td>' + d.mean_intra_pae.toFixed(1) + ' Å</td>' +
-          '<td><span class="badge" style="background:#1e293b;">' + d.status + '</span></td>';
+
+        const tdId = document.createElement('td');
+        const strong = document.createElement('strong');
+        strong.textContent = String(d.domain_id);
+        tdId.appendChild(strong);
+        tr.appendChild(tdId);
+
+        const tdSpan = document.createElement('td');
+        tdSpan.textContent = d.start_res + ' - ' + d.end_res;
+        tr.appendChild(tdSpan);
+
+        const tdLen = document.createElement('td');
+        tdLen.textContent = d.length + ' aa';
+        tr.appendChild(tdLen);
+
+        const tdPlddt = document.createElement('td');
+        tdPlddt.textContent = Number(d.mean_plddt).toFixed(1);
+        tr.appendChild(tdPlddt);
+
+        const tdPae = document.createElement('td');
+        tdPae.textContent = Number(d.mean_intra_pae).toFixed(1) + ' Å';
+        tr.appendChild(tdPae);
+
+        const tdStatus = document.createElement('td');
+        const badge = document.createElement('span');
+        badge.className = 'badge';
+        badge.style.background = '#1e293b';
+        badge.textContent = String(d.status);
+        tdStatus.appendChild(badge);
+        tr.appendChild(tdStatus);
+
         tbody.appendChild(tr);
       });
     }
@@ -726,34 +890,72 @@ def generate_dashboard(
     pdb_path: Optional[pathlib.Path],
     cif_path: Optional[pathlib.Path],
     metadata_path: pathlib.Path,
-    pae_path: pathlib.Path,
-    output_html_path: pathlib.Path
+    pae_path: Optional[pathlib.Path],
+    output_html_path: pathlib.Path,
+    plddt_res: Optional[Dict[str, Any]] = None,
+    pae_res: Optional[Dict[str, Any]] = None,
 ) -> pathlib.Path:
     """Synthesizes all structure data, metrics, and matrices into a standalone HTML dashboard."""
     output_html_path = pathlib.Path(output_html_path).resolve()
     output_html_path.parent.mkdir(parents=True, exist_ok=True)
+    metadata_path = pathlib.Path(metadata_path)
 
     # 1. Parse Metadata & pLDDT
-    plddt_source = pdb_path or cif_path or metadata_path
-    scores, meta = extract_plddt(plddt_source)
-    plddt_res = analyze_plddt_scores(scores, meta)
+    if plddt_res is None:
+        plddt_source = pdb_path or cif_path or metadata_path
+        scores, meta = extract_plddt(plddt_source)
+        plddt_res = analyze_plddt_scores(scores, meta)
+    else:
+        scores = plddt_res["per_residue_plddt"]
 
-    # 2. Parse PAE
-    pae_res = analyze_pae_matrix(pae_path)
+    # 2. Parse PAE (optional when AFDB entry lacks paeDocUrl)
+    if pae_res is None:
+        if pae_path is not None:
+            pae_res = analyze_pae_matrix(pathlib.Path(pae_path))
+        else:
+            pae_res = {
+                "sequence_length": len(scores),
+                "max_pae_scale": 31.75,
+                "detected_domains": [],
+                "domain_count": 0,
+                "inter_domain_flexibility": [],
+                "overall_pae_status": "PAE Data Unavailable",
+                "conclusion": "No PAE matrix was available for domain analysis.",
+                "warnings": ["[!] WARNING: PAE matrix was not retrieved."],
+                "matrix": []
+            }
 
-    # 3. Read PDB coordinates string
-    pdb_text = ""
-    if pdb_path and pdb_path.exists():
-        pdb_text = pdb_path.read_text(encoding="utf-8", errors="ignore")
+    # 3. Read 3D structure coordinates (PDB preferred, fallback to mmCIF)
+    structure_text = ""
+    structure_format = "pdb"
+    if pdb_path and pathlib.Path(pdb_path).exists():
+        structure_text = pathlib.Path(pdb_path).read_text(encoding="utf-8", errors="ignore")
+        structure_format = "pdb"
+    elif cif_path and pathlib.Path(cif_path).exists():
+        structure_text = pathlib.Path(cif_path).read_text(encoding="utf-8", errors="ignore")
+        structure_format = "cif"
 
-    # Read Metadata info
-    meta_json = json.loads(metadata_path.read_text(encoding="utf-8"))
-    entry_meta = meta_json[0] if isinstance(meta_json, list) and len(meta_json) > 0 else meta_json
+    # Read Metadata info safely (handling UTF-8 BOM and explicit JSON nulls)
+    meta_json = json.loads(metadata_path.read_text(encoding="utf-8-sig"))
+    if isinstance(meta_json, list):
+        if not meta_json or not isinstance(meta_json[0], dict):
+            raise ValueError(f"Malformed AlphaFold metadata JSON in {metadata_path}")
+        entry_meta = meta_json[0]
+    elif isinstance(meta_json, dict):
+        entry_meta = meta_json
+    else:
+        raise ValueError(f"Malformed AlphaFold metadata JSON in {metadata_path}")
 
-    protein_name = entry_meta.get("uniprotDescription", "Protein Structure Model")
-    gene = entry_meta.get("gene", "N/A")
-    organism = entry_meta.get("organismScientificName", "Unknown")
-    entry_id = entry_meta.get("entryId", metadata_path.stem.replace("-metadata", ""))
+    protein_name = str(entry_meta.get("uniprotDescription") or "Protein Structure Model")
+    gene = str(entry_meta.get("gene") or "N/A")
+    organism = str(entry_meta.get("organismScientificName") or "Unknown")
+    entry_id = str(entry_meta.get("entryId") or metadata_path.stem.replace("-metadata", ""))
+    uniprot_start = entry_meta.get("uniprotStart")
+    residue_start = (
+        uniprot_start
+        if isinstance(uniprot_start, int) and not isinstance(uniprot_start, bool) and uniprot_start >= 1
+        else 1
+    )
     seq_len = plddt_res["sequence_length"]
     global_plddt = plddt_res["mean_plddt"]
 
@@ -767,23 +969,7 @@ def generate_dashboard(
     else:
         plddt_badge = "badge-plddt-vlow"
 
-    # Downstream recommendation text
-    if plddt_res["classification"] == "Highly Intrinsically Disordered":
-        downstream_rec = (
-            "The protein is largely disordered. Global Foldseek structural alignment and whole-protein "
-            "docking are not advised. If small structured motifs exist, restrict queries strictly to those boundaries."
-        )
-    elif pae_res["domain_count"] > 1 and "Flexible" in pae_res["overall_pae_status"]:
-        downstream_rec = (
-            f"Multi-domain structure with {pae_res['domain_count']} rigid domains separated by flexible linkers. "
-            "Perform Foldseek searches and binding site docking on individual domains independently, as their "
-            "relative orientation is dynamic."
-        )
-    else:
-        downstream_rec = (
-            "The structure demonstrates high global confidence and rigid packing. Suitable for full-length "
-            "Foldseek homolog searches, pocket detection, and molecular docking."
-        )
+    downstream_rec = build_downstream_recommendation(plddt_res, pae_res)
 
     # Combine domain pLDDT means
     domains_data = []
@@ -801,6 +987,9 @@ def generate_dashboard(
             "status": d["status"]
         })
 
+    raw_pae_matrix = pae_res.get("matrix") or []
+    display_pae_matrix = _downsample_pae_matrix(raw_pae_matrix, max_dim=MAX_PAE_DISPLAY_DIM)
+
     # Prepare Data Payload
     data_payload = {
         "entry_id": entry_id,
@@ -808,6 +997,8 @@ def generate_dashboard(
         "gene": gene,
         "organism": organism,
         "sequence_length": seq_len,
+        "residue_start": residue_start,
+        "structure_format": structure_format,
         "global_plddt": global_plddt,
         "plddt_scores": scores,
         "plddt_analysis": {
@@ -816,59 +1007,78 @@ def generate_dashboard(
             "classification": plddt_res["classification"],
             "disordered_regions": plddt_res["disordered_regions"]
         },
-        "pae_matrix": pae_res["matrix"],
+        "pae_matrix": display_pae_matrix,
+        "pae_orig_length": len(raw_pae_matrix) if raw_pae_matrix else seq_len,
         "domains": domains_data,
         "inter_domain_flexibility": pae_res["inter_domain_flexibility"],
         "overall_pae_status": pae_res["overall_pae_status"]
     }
 
-    # Warnings HTML
+    # Warnings HTML (escaped)
     all_warnings = plddt_res["warnings"] + pae_res["warnings"]
     warnings_html = ""
     if all_warnings:
-        warn_items = "".join(f"<li style='margin-left:16px;'>{w}</li>" for w in all_warnings)
+        warn_items = "".join(
+            f"<li style='margin-left:16px;'>{html.escape(str(w), quote=True)}</li>"
+            for w in all_warnings
+        )
         warnings_html = f"<div class='alert-box alert-warning'><strong>Structural Warnings:</strong><ul>{warn_items}</ul></div>"
 
-    # Replace Template Tokens
-    html_content = HTML_TEMPLATE
-    html_content = html_content.replace("__PROTEIN_NAME__", protein_name)
-    html_content = html_content.replace("__GENE__", gene)
-    html_content = html_content.replace("__ORGANISM__", organism)
-    html_content = html_content.replace("__ENTRY_ID__", entry_id)
-    html_content = html_content.replace("__SEQ_LEN__", str(seq_len))
-    html_content = html_content.replace("__GLOBAL_PLDDT__", f"{global_plddt:.1f}")
-    html_content = html_content.replace("__PLDDT_BADGE_CLASS__", plddt_badge)
-    html_content = html_content.replace("__ARCHITECTURE_STATUS__", pae_res["overall_pae_status"])
-    html_content = html_content.replace("__PCT_VHIGH__", f"{plddt_res['distribution']['very_high_gt_90']['percentage']:.1f}")
-    html_content = html_content.replace("__PCT_CONF__", f"{plddt_res['distribution']['confident_70_90']['percentage']:.1f}")
-    html_content = html_content.replace("__PCT_LOW__", f"{plddt_res['distribution']['low_50_70']['percentage']:.1f}")
-    html_content = html_content.replace("__PCT_VLOW__", f"{plddt_res['distribution']['very_low_lt_50']['percentage']:.1f}")
-    html_content = html_content.replace("__WARNINGS_HTML__", warnings_html)
-    html_content = html_content.replace("__DOWNSTREAM_REC__", downstream_rec)
-    html_content = html_content.replace("__PDB_DATA__", pdb_text)
-    html_content = html_content.replace("__DATA_JSON__", json.dumps(data_payload))
+    # Single-pass replacement prevents cross-token expansion and XSS injection
+    replacements = {
+        "__PROTEIN_NAME__": html.escape(protein_name, quote=True),
+        "__GENE__": html.escape(gene, quote=True),
+        "__ORGANISM__": html.escape(organism, quote=True),
+        "__ENTRY_ID__": html.escape(entry_id, quote=True),
+        "__SEQ_LEN__": str(seq_len),
+        "__GLOBAL_PLDDT__": f"{global_plddt:.1f}",
+        "__PLDDT_BADGE_CLASS__": plddt_badge,
+        "__ARCHITECTURE_STATUS__": html.escape(str(pae_res["overall_pae_status"]), quote=True),
+        "__PCT_VHIGH__": f"{plddt_res['distribution']['very_high_gt_90']['percentage']:.1f}",
+        "__PCT_CONF__": f"{plddt_res['distribution']['confident_70_90']['percentage']:.1f}",
+        "__PCT_LOW__": f"{plddt_res['distribution']['low_50_70']['percentage']:.1f}",
+        "__PCT_VLOW__": f"{plddt_res['distribution']['very_low_lt_50']['percentage']:.1f}",
+        "__WARNINGS_HTML__": warnings_html,
+        "__DOWNSTREAM_REC__": html.escape(downstream_rec, quote=True),
+        "__PDB_DATA__": _escape_json_for_script(structure_text),
+        "__DATA_JSON__": _escape_json_for_script(data_payload),
+    }
+    token_re = re.compile("|".join(re.escape(k) for k in replacements))
+    html_content = token_re.sub(lambda m: replacements[m.group(0)], HTML_TEMPLATE)
 
     output_html_path.write_text(html_content, encoding="utf-8")
     return output_html_path
 
 
 def main():
+    _configure_stdio()
     parser = argparse.ArgumentParser(
         description="Generate standalone HTML/Canvas visualization dashboard for AlphaFold structure."
     )
     parser.add_argument("-m", "--metadata", type=str, required=True, help="Path to AFDB metadata JSON")
-    parser.add_argument("-p", "--pae", type=str, required=True, help="Path to AFDB PAE JSON")
+    parser.add_argument("-p", "--pae", type=str, default=None, help="Optional path to AFDB PAE JSON")
     parser.add_argument("--pdb", type=str, default=None, help="Path to PDB structure file")
     parser.add_argument("--cif", type=str, default=None, help="Path to mmCIF structure file")
     parser.add_argument("-o", "--output-html", type=str, required=True, help="Target output path for dashboard.html")
 
     args = parser.parse_args()
 
+    if not args.metadata.strip():
+        parser.error("--metadata must be a non-empty file path.")
+    if not args.output_html.strip():
+        parser.error("--output-html must be a non-empty file path.")
+    if args.pae is not None and not args.pae.strip():
+        parser.error("--pae must be a non-empty file path when specified.")
+    if args.pdb is not None and not args.pdb.strip():
+        parser.error("--pdb must be a non-empty file path when specified.")
+    if args.cif is not None and not args.cif.strip():
+        parser.error("--cif must be a non-empty file path when specified.")
+
     try:
-        pdb_p = pathlib.Path(args.pdb) if args.pdb else None
-        cif_p = pathlib.Path(args.cif) if args.cif else None
+        pdb_p = pathlib.Path(args.pdb) if args.pdb is not None else None
+        cif_p = pathlib.Path(args.cif) if args.cif is not None else None
         meta_p = pathlib.Path(args.metadata)
-        pae_p = pathlib.Path(args.pae)
+        pae_p = pathlib.Path(args.pae) if args.pae is not None else None
         out_p = pathlib.Path(args.output_html)
 
         result_path = generate_dashboard(

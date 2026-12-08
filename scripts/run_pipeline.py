@@ -9,7 +9,6 @@ analysis, and interactive Canvas UI dashboard generation in a single command.
 
 import argparse
 import json
-import os
 import pathlib
 import sys
 from typing import Any, Dict
@@ -18,14 +17,24 @@ try:
     from fetch_structure import fetch_alphafold_data
     from analyze_plddt import extract_plddt, analyze_plddt_scores
     from analyze_pae import analyze_pae_matrix
-    from generate_dashboard import generate_dashboard
+    from generate_dashboard import build_downstream_recommendation, generate_dashboard
 except ImportError:
     script_dir = pathlib.Path(__file__).resolve().parent
     sys.path.insert(0, str(script_dir))
     from fetch_structure import fetch_alphafold_data
     from analyze_plddt import extract_plddt, analyze_plddt_scores
     from analyze_pae import analyze_pae_matrix
-    from generate_dashboard import generate_dashboard
+    from generate_dashboard import build_downstream_recommendation, generate_dashboard
+
+
+def _configure_stdio() -> None:
+    """Avoid UnicodeEncodeError on ASCII or legacy Windows console encodings."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(errors="replace")
+            except Exception:
+                pass
 
 
 def run_full_pipeline(
@@ -36,6 +45,11 @@ def run_full_pipeline(
     timeout: int = 30
 ) -> Dict[str, Any]:
     """Execute full end-to-end AlphaFold database retrieval, analysis, and visualization."""
+    if not str(output_dir).strip():
+        raise ValueError("output_dir must be a non-empty directory path.")
+    if isinstance(timeout, bool) or timeout <= 0:
+        raise ValueError(f"timeout must be a positive integer, got {timeout!r}")
+
     output_dir = pathlib.Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
 
@@ -72,39 +86,26 @@ def run_full_pipeline(
             "overall_pae_status": "PAE Data Unavailable",
             "conclusion": "No PAE matrix was available for domain analysis.",
             "warnings": ["[!] WARNING: PAE matrix was not retrieved."],
-            "matrix": [[15.0] * len(scores) for _ in range(len(scores))]
+            "matrix": []
         }
 
-    # 4. Generate Dashboard
+    # 4. Generate Dashboard (reuse computed analysis results; allow missing PAE)
     dashboard_path = output_dir / "dashboard.html"
     generate_dashboard(
         pdb_path=pdb_path,
         cif_path=cif_path,
         metadata_path=meta_path,
-        pae_path=pae_path if pae_path else output_dir / "placeholder_pae.json",
-        output_html_path=dashboard_path
+        pae_path=pae_path,
+        output_html_path=dashboard_path,
+        plddt_res=plddt_res,
+        pae_res=pae_res,
     )
 
     # Compile Consolidated Warnings
     all_warnings = fetch_summary["warnings"] + plddt_res["warnings"] + pae_res["warnings"]
 
     # Downstream Guidance
-    if plddt_res["classification"] == "Highly Intrinsically Disordered":
-        downstream_rec = (
-            "The protein is largely disordered (pLDDT < 50). Whole-protein structural alignment "
-            "(Foldseek) and global docking are not recommended. Restrict queries to confirmed "
-            "rigid domains if present."
-        )
-    elif pae_res["domain_count"] > 1 and "Flexible" in pae_res["overall_pae_status"]:
-        downstream_rec = (
-            f"Multi-domain structure with {pae_res['domain_count']} rigid domains and flexible linkers. "
-            "Analyze and dock individual domains separately, as global inter-domain orientation is variable."
-        )
-    else:
-        downstream_rec = (
-            "Well-folded monolithic structure. Suitable for whole-protein Foldseek homolog searches, "
-            "pocket prediction, and molecular docking."
-        )
+    downstream_rec = build_downstream_recommendation(plddt_res, pae_res)
 
     # Return Consolidated Report
     return {
@@ -164,7 +165,7 @@ def print_formatted_report(report: Dict[str, Any]):
     print("-" * 72)
 
     print("Confidence Distribution:")
-    print(f"  - Very High (>90)    : {dist['very_high_gt_90']['count']:4d} aa ({dist['very_high_gt_90']['percentage']:5.1f}%)")
+    print(f"  - Very High (>=90)   : {dist['very_high_gt_90']['count']:4d} aa ({dist['very_high_gt_90']['percentage']:5.1f}%)")
     print(f"  - Confident (70-90)  : {dist['confident_70_90']['count']:4d} aa ({dist['confident_70_90']['percentage']:5.1f}%)")
     print(f"  - Low (50-70)        : {dist['low_50_70']['count']:4d} aa ({dist['low_50_70']['percentage']:5.1f}%)")
     print(f"  - Very Low (<50/IDR) : {dist['very_low_lt_50']['count']:4d} aa ({dist['very_low_lt_50']['percentage']:5.1f}%)")
@@ -174,7 +175,7 @@ def print_formatted_report(report: Dict[str, Any]):
     print("Rigid Domain Breakdown:")
     if pae["detected_domains"]:
         for d in pae["detected_domains"]:
-            print(f"  [{d['domain_id']}] Residues {d['start_res']:4d} - {d['end_res']:4d} ({d['length']:3d} aa) | Mean Intra-PAE: {d['mean_intra_pae']:4.1f} Å | {d['status']}")
+            print(f"  [{d['domain_id']}] Residues {d['start_res']:4d} - {d['end_res']:4d} ({d['length']:3d} aa) | Mean Intra-PAE: {d['mean_intra_pae']:4.1f} A | {d['status']}")
     else:
         print("  No rigid domains detected (unstructured or continuous disorder).")
 
@@ -182,7 +183,7 @@ def print_formatted_report(report: Dict[str, Any]):
         print("-" * 72)
         print("Inter-Domain Flexibility:")
         for f in pae["inter_domain_flexibility"]:
-            print(f"  - {f['domain_pair']} {f['residue_spans']}: Mean PAE {f['mean_inter_pae']:.1f} Å -> {f['flexibility_status']}")
+            print(f"  - {f['domain_pair']} {f['residue_spans']}: Mean PAE {f['mean_inter_pae']:.1f} A -> {f['flexibility_status']}")
 
     if plddt["disordered_regions"]:
         print("-" * 72)
@@ -211,6 +212,7 @@ def print_formatted_report(report: Dict[str, Any]):
 
 
 def main():
+    _configure_stdio()
     parser = argparse.ArgumentParser(
         description="Run end-to-end AlphaFold database retrieval, analysis, and Canvas dashboard generation."
     )
@@ -223,6 +225,13 @@ def main():
 
     args = parser.parse_args()
 
+    if not args.output_dir.strip():
+        parser.error("--output-dir must be a non-empty directory path.")
+    if args.timeout <= 0:
+        parser.error("--timeout must be a positive integer.")
+    if args.json_out is not None and not args.json_out.strip():
+        parser.error("--json-out must be a non-empty file path when specified.")
+
     try:
         report = run_full_pipeline(
             uniprot_id=args.uniprot_id,
@@ -234,8 +243,10 @@ def main():
 
         print_formatted_report(report)
 
-        if args.json_out:
-            pathlib.Path(args.json_out).write_text(json.dumps(report, indent=2), encoding="utf-8")
+        if args.json_out is not None:
+            json_out_path = pathlib.Path(args.json_out)
+            json_out_path.parent.mkdir(parents=True, exist_ok=True)
+            json_out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
     except Exception as err:
         print(f"Error in pipeline: {err}", file=sys.stderr)

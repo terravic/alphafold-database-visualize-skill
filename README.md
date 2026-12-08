@@ -189,7 +189,7 @@ alphafold-database-visualize-skill/
 ├── SKILL.md                                  # Skill specification and agent execution rules
 ├── README.md                                 # Project documentation and non-technical user guide
 ├── LICENSE                                   # Apache License, Version 2.0
-├── requirements.txt                          # Optional performance dependencies (numpy, requests)
+├── requirements.txt                          # Dependency notes (zero third-party runtime dependencies)
 ├── assets/
 │   └── alphafold_skill_overview.jpg          # Workflow diagram and dashboard interface visual
 ├── scripts/
@@ -223,13 +223,7 @@ alphafold-database-visualize-skill/
 
 ## Installation and Requirements
 
-The core scripts require only Python 3.8+ and standard library modules (`urllib.request`, `json`, `math`, `argparse`, `dataclasses`, `pathlib`, `unittest`). No compilation steps, Node.js dependencies, or `uv` package managers are required.
-
-To install optional packages for faster matrix computations and HTTP sessions:
-
-```bash
-pip install -r requirements.txt
-```
+The core scripts require only Python 3.8+ and standard library modules (`urllib.request`, `json`, `math`, `argparse`, `html`, `pathlib`, `re`, `unittest`). No third-party packages, compilation steps, Node.js dependencies, or `uv` package managers are required.
 
 ---
 

@@ -11,30 +11,50 @@ and emits synthesized structural conclusions and warnings.
 import argparse
 import json
 import math
-import os
 import pathlib
 import re
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 
+_CIF_TOKEN_RE = re.compile(r"""(?<!\S)(?:'([^']*)'|"([^"]*)"|(\S+))""")
+
+
+def _configure_stdio() -> None:
+    """Avoid UnicodeEncodeError on ASCII or legacy Windows console encodings."""
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(errors="replace")
+            except Exception:
+                pass
+
+
+def _tokenize_cif_row(line: str) -> List[str]:
+    return [m.group(1) if m.group(1) is not None else (m.group(2) if m.group(2) is not None else m.group(3)) for m in _CIF_TOKEN_RE.finditer(line)]
+
 
 def parse_plddt_from_pdb(pdb_path: pathlib.Path) -> List[Tuple[int, str, float]]:
-    """Extract per-residue (residue_index, residue_name, plddt) from PDB CA atoms."""
+    """Extract per-residue (residue_index, residue_name, plddt) from PDB ATOM CA records."""
     residues: List[Tuple[int, str, float]] = []
     seen_res = set()
     for line in pdb_path.read_text(encoding="utf-8", errors="ignore").splitlines():
-        if line.startswith("ATOM") or line.startswith("HETATM"):
-            atom_name = line[12:16].strip()
-            if atom_name == "CA":
-                try:
-                    res_seq = int(line[22:26].strip())
-                    res_name = line[17:20].strip()
-                    b_factor = float(line[60:66].strip())
-                    if res_seq not in seen_res:
-                        seen_res.add(res_seq)
-                        residues.append((res_seq, res_name, b_factor))
-                except (ValueError, IndexError):
-                    continue
+        if not line.startswith("ATOM  "):
+            continue
+        if len(line) > 16 and line[16] not in (" ", "A"):
+            continue
+        if line[12:16].strip() != "CA":
+            continue
+        try:
+            res_seq = int(line[22:26].strip())
+            res_name = line[17:20].strip()
+            b_factor = float(line[60:66].strip())
+            if not math.isfinite(b_factor):
+                continue
+            if res_seq not in seen_res:
+                seen_res.add(res_seq)
+                residues.append((res_seq, res_name, b_factor))
+        except (ValueError, IndexError):
+            continue
     return residues
 
 
@@ -43,41 +63,86 @@ def parse_plddt_from_cif(cif_path: pathlib.Path) -> List[Tuple[int, str, float]]
     residues: List[Tuple[int, str, float]] = []
     seen_res = set()
     lines = cif_path.read_text(encoding="utf-8", errors="ignore").splitlines()
-    
+
     in_atom_site = False
+    seen_data_row = False
     headers: List[str] = []
-    
+
     for line in lines:
         stripped = line.strip()
-        if stripped.startswith("loop_"):
+        if stripped == "loop_" or stripped.startswith("loop_ "):
             in_atom_site = False
+            seen_data_row = False
             headers = []
             continue
-        if stripped.startswith("_atom_site."):
+        if stripped.startswith("_atom_site.") and not seen_data_row:
             in_atom_site = True
-            headers.append(stripped)
+            headers.append(stripped.split()[0])
             continue
-        if in_atom_site:
-            if not stripped or stripped.startswith("#") or stripped.startswith("data_"):
-                in_atom_site = False
+        if not in_atom_site:
+            continue
+        if (
+            not stripped
+            or stripped.startswith("#")
+            or stripped.startswith("_")
+            or stripped.startswith(("data_", "save_", "stop_", "global_"))
+        ):
+            in_atom_site = False
+            seen_data_row = False
+            continue
+
+        seen_data_row = True
+        parts = _tokenize_cif_row(stripped)
+        if len(parts) < len(headers):
+            continue
+        try:
+            col_map = {h: parts[idx] for idx, h in enumerate(headers)}
+            group_pdb = col_map.get("_atom_site.group_PDB")
+            if group_pdb is not None and group_pdb != "ATOM":
                 continue
-            parts = stripped.split()
-            if len(parts) >= len(headers):
-                try:
-                    col_map = {h: parts[idx] for idx, h in enumerate(headers)}
-                    atom_id = col_map.get("_atom_site.label_atom_id", col_map.get("_atom_site.auth_atom_id", ""))
-                    if atom_id == "CA":
-                        seq_str = col_map.get("_atom_site.label_seq_id", col_map.get("_atom_site.auth_seq_id", ""))
-                        comp_id = col_map.get("_atom_site.label_comp_id", col_map.get("_atom_site.auth_comp_id", "UNK"))
-                        b_str = col_map.get("_atom_site.B_iso_or_equiv", "0.0")
-                        res_seq = int(seq_str)
-                        b_factor = float(b_str)
-                        if res_seq not in seen_res:
-                            seen_res.add(res_seq)
-                            residues.append((res_seq, comp_id, b_factor))
-                except (ValueError, KeyError, IndexError):
-                    continue
+            alt_id = col_map.get("_atom_site.label_alt_id")
+            if alt_id is not None and alt_id not in (".", "?", "A"):
+                continue
+            atom_id = col_map.get("_atom_site.label_atom_id", col_map.get("_atom_site.auth_atom_id", ""))
+            if atom_id != "CA":
+                continue
+            seq_str = col_map.get("_atom_site.label_seq_id", col_map.get("_atom_site.auth_seq_id", ""))
+            comp_id = col_map.get("_atom_site.label_comp_id", col_map.get("_atom_site.auth_comp_id", "UNK"))
+            b_str = col_map.get("_atom_site.B_iso_or_equiv", "")
+            res_seq = int(seq_str)
+            b_factor = float(b_str)
+            if not math.isfinite(b_factor):
+                continue
+            if res_seq not in seen_res:
+                seen_res.add(res_seq)
+                residues.append((res_seq, comp_id, b_factor))
+        except (ValueError, KeyError, IndexError):
+            continue
     return residues
+
+
+def _find_companion_structure_files(parent_dir: pathlib.Path, base_name: str) -> List[pathlib.Path]:
+    """Return candidate companion PDB/CIF paths (including AFDB versioned *-model_vN files)."""
+    safe_base = pathlib.Path(base_name).name
+    if not safe_base or safe_base in (".", ".."):
+        return []
+    candidates: List[pathlib.Path] = []
+    exact_pdb = parent_dir / f"{safe_base}-model.pdb"
+    if exact_pdb.is_file():
+        candidates.append(exact_pdb)
+    pdb_prefix = f"{safe_base}-model_v"
+    candidates.extend(sorted(
+        (p for p in parent_dir.iterdir() if p.is_file() and p.name.startswith(pdb_prefix) and p.name.endswith(".pdb")),
+        reverse=True,
+    ))
+    exact_cif = parent_dir / f"{safe_base}-model.cif"
+    if exact_cif.is_file():
+        candidates.append(exact_cif)
+    candidates.extend(sorted(
+        (p for p in parent_dir.iterdir() if p.is_file() and p.name.startswith(pdb_prefix) and p.name.endswith(".cif")),
+        reverse=True,
+    ))
+    return candidates
 
 
 def extract_plddt(input_path: pathlib.Path) -> Tuple[List[float], Dict[str, Any]]:
@@ -91,28 +156,36 @@ def extract_plddt(input_path: pathlib.Path) -> Tuple[List[float], Dict[str, Any]
 
     suffix = input_path.suffix.lower()
     if suffix == ".json":
-        data = json.loads(input_path.read_text(encoding="utf-8"))
-        entry = data[0] if isinstance(data, list) and len(data) > 0 else data
-        metadata["entryId"] = entry.get("entryId", "Unknown")
-        metadata["uniprotAccession"] = entry.get("uniprotAccession", "Unknown")
-        metadata["gene"] = entry.get("gene", "Unknown")
-        metadata["uniprotDescription"] = entry.get("uniprotDescription", "Unknown")
-        metadata["globalMetricValue"] = entry.get("globalMetricValue")
-        
-        if "plddtScores" in entry and isinstance(entry["plddtScores"], list):
-            scores = [float(x) for x in entry["plddtScores"]]
+        data = json.loads(input_path.read_text(encoding="utf-8-sig"))
+        if isinstance(data, list):
+            if not data or not isinstance(data[0], dict):
+                raise ValueError(f"Malformed AlphaFold metadata JSON in {input_path}")
+            entry = data[0]
+        elif isinstance(data, dict):
+            entry = data
         else:
-            # Look for companion pdb or cif in the same directory
-            base_name = entry.get("entryId", input_path.stem.replace("-metadata", ""))
-            parent_dir = input_path.parent
-            pdb_cand = parent_dir / f"{base_name}-model.pdb"
-            cif_cand = parent_dir / f"{base_name}-model.cif"
-            if pdb_cand.exists():
-                pdb_res = parse_plddt_from_pdb(pdb_cand)
-                scores = [r[2] for r in pdb_res]
-            elif cif_cand.exists():
-                cif_res = parse_plddt_from_cif(cif_cand)
-                scores = [r[2] for r in cif_res]
+            raise ValueError(f"Malformed AlphaFold metadata JSON in {input_path}")
+
+        metadata["entryId"] = str(entry.get("entryId") or "Unknown")
+        metadata["uniprotAccession"] = str(entry.get("uniprotAccession") or "Unknown")
+        metadata["gene"] = str(entry.get("gene") or "Unknown")
+        metadata["uniprotDescription"] = str(entry.get("uniprotDescription") or "Unknown")
+        metadata["globalMetricValue"] = entry.get("globalMetricValue")
+
+        raw_scores = entry.get("plddtScores")
+        if isinstance(raw_scores, list) and raw_scores:
+            scores = [float(x) for x in raw_scores]
+        else:
+            base_name = str(entry.get("entryId") or input_path.stem.replace("-metadata", ""))
+            for cand in _find_companion_structure_files(input_path.parent, base_name):
+                parsed = (
+                    parse_plddt_from_pdb(cand)
+                    if cand.suffix.lower() == ".pdb"
+                    else parse_plddt_from_cif(cand)
+                )
+                if parsed:
+                    scores = [r[2] for r in parsed]
+                    break
     elif suffix == ".pdb":
         pdb_res = parse_plddt_from_pdb(input_path)
         scores = [r[2] for r in pdb_res]
@@ -124,12 +197,11 @@ def extract_plddt(input_path: pathlib.Path) -> Tuple[List[float], Dict[str, Any]
     else:
         raise ValueError(f"Unsupported file format '{suffix}'. Expected .json, .pdb, or .cif")
 
-    if not scores and metadata.get("globalMetricValue") is not None:
-        # Fallback if only global mean is present
-        scores = [float(metadata["globalMetricValue"])]
-
     if not scores:
-        raise ValueError(f"Could not extract pLDDT confidence scores from {input_path}")
+        raise ValueError(
+            f"Could not extract per-residue pLDDT confidence scores from {input_path}. "
+            "Pass a .pdb/.cif structure file or place a companion model file beside the metadata JSON."
+        )
 
     return scores, metadata
 
@@ -174,6 +246,12 @@ def analyze_plddt_scores(scores: List[float], metadata: Optional[Dict[str, Any]]
     total_res = len(scores)
     if total_res == 0:
         raise ValueError("Empty score list provided.")
+    validated: List[float] = []
+    for x in scores:
+        if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x):
+            raise ValueError(f"Invalid non-finite pLDDT score: {x!r}")
+        validated.append(float(x))
+    scores = validated
 
     mean_plddt = sum(scores) / total_res
     sorted_scores = sorted(scores)
@@ -254,6 +332,7 @@ def analyze_plddt_scores(scores: List[float], metadata: Optional[Dict[str, Any]]
 
 
 def main():
+    _configure_stdio()
     parser = argparse.ArgumentParser(
         description="Analyze AlphaFold pLDDT structural confidence and disorder heuristics."
     )
@@ -261,6 +340,10 @@ def main():
     parser.add_argument("--json-out", type=str, default=None, help="Optional path to save analysis results JSON")
 
     args = parser.parse_args()
+    if not args.input_file.strip():
+        parser.error("input_file must be a non-empty file path.")
+    if args.json_out is not None and not args.json_out.strip():
+        parser.error("--json-out must be a non-empty file path when specified.")
 
     try:
         input_path = pathlib.Path(args.input_file)
@@ -277,7 +360,7 @@ def main():
         print("-" * 72)
         print("Confidence Score Breakdown:")
         d = res["distribution"]
-        print(f"  - Very High (pLDDT > 90) : {d['very_high_gt_90']['count']:4d} residues ({d['very_high_gt_90']['percentage']:5.1f}%)")
+        print(f"  - Very High (pLDDT >= 90): {d['very_high_gt_90']['count']:4d} residues ({d['very_high_gt_90']['percentage']:5.1f}%)")
         print(f"  - Confident (70-90)      : {d['confident_70_90']['count']:4d} residues ({d['confident_70_90']['percentage']:5.1f}%)")
         print(f"  - Low       (50-70)      : {d['low_50_70']['count']:4d} residues ({d['low_50_70']['percentage']:5.1f}%)")
         print(f"  - Very Low  (pLDDT < 50) : {d['very_low_lt_50']['count']:4d} residues ({d['very_low_lt_50']['percentage']:5.1f}%)")
@@ -308,8 +391,10 @@ def main():
                 print(w)
         print("=" * 72)
 
-        if args.json_out:
-            pathlib.Path(args.json_out).write_text(json.dumps(res, indent=2), encoding="utf-8")
+        if args.json_out is not None:
+            json_out_path = pathlib.Path(args.json_out)
+            json_out_path.parent.mkdir(parents=True, exist_ok=True)
+            json_out_path.write_text(json.dumps(res, indent=2), encoding="utf-8")
 
     except Exception as err:
         print(f"Error: {err}", file=sys.stderr)

@@ -9,7 +9,7 @@ Modern agent environments (including Gemini Enterprise App, Antigravity, and oth
 The AlphaFold database visualization skill produces a self-contained HTML document containing:
 
 1. Embedded 3D Molecular Graphics: Utilizes 3Dmol.js (WebGL) to render cartoon, surface, and stick representations of protein structures directly from embedded PDB/CIF coordinate strings.
-2. Interactive PAE Matrix: Implements an HTML5 Canvas-based 2D heatmap renderer supporting interactive residue hover, crosshair inspection, domain boundary overlay boxes, and zoom controls.
+2. Interactive PAE Matrix: Implements an HTML5 Canvas-based 2D heatmap renderer supporting interactive residue hover inspection and domain boundary overlay boxes.
 3. Per-Residue pLDDT Confidence Profile: Uses responsive SVG/HTML5 vector plotting to display per-residue confidence scores colored by AlphaFold threshold bands (Very High, Confident, Low, Very Low).
 4. Structural Domain Breakdown: Tabular summaries of detected rigid domains with per-domain mean pLDDT, residue spans, and intra-domain flexibility indices.
 
