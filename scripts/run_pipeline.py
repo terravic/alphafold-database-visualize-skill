@@ -13,17 +13,18 @@ import pathlib
 import sys
 from typing import Any, Dict
 
-try:
+if __package__:
+    from .fetch_structure import fetch_alphafold_data
+    from .analyze_plddt import extract_plddt, analyze_plddt_scores
+    from .analyze_pae import analyze_pae_matrix, make_unavailable_pae_result
+    from .generate_dashboard import build_downstream_recommendation, generate_dashboard
+else:
+    script_dir = str(pathlib.Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
     from fetch_structure import fetch_alphafold_data
     from analyze_plddt import extract_plddt, analyze_plddt_scores
-    from analyze_pae import analyze_pae_matrix
-    from generate_dashboard import build_downstream_recommendation, generate_dashboard
-except ImportError:
-    script_dir = pathlib.Path(__file__).resolve().parent
-    sys.path.insert(0, str(script_dir))
-    from fetch_structure import fetch_alphafold_data
-    from analyze_plddt import extract_plddt, analyze_plddt_scores
-    from analyze_pae import analyze_pae_matrix
+    from analyze_pae import analyze_pae_matrix, make_unavailable_pae_result
     from generate_dashboard import build_downstream_recommendation, generate_dashboard
 
 
@@ -51,9 +52,7 @@ def run_full_pipeline(
         raise ValueError(f"timeout must be a positive integer, got {timeout!r}")
 
     output_dir = pathlib.Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Fetch
     fetch_summary = fetch_alphafold_data(
         uniprot_id=uniprot_id,
         output_dir=output_dir,
@@ -68,28 +67,16 @@ def run_full_pipeline(
     pdb_path = pathlib.Path(files["pdb"]) if "pdb" in files else None
     cif_path = pathlib.Path(files["cif"]) if "cif" in files else None
 
-    # 2. Analyze pLDDT
     plddt_source = pdb_path or cif_path or meta_path
     scores, meta = extract_plddt(plddt_source)
     plddt_res = analyze_plddt_scores(scores, meta)
 
-    # 3. Analyze PAE
-    if pae_path and pae_path.exists():
+    if pae_path is not None and pae_path.exists():
         pae_res = analyze_pae_matrix(pae_path)
     else:
-        pae_res = {
-            "sequence_length": len(scores),
-            "max_pae_scale": 31.75,
-            "detected_domains": [],
-            "domain_count": 0,
-            "inter_domain_flexibility": [],
-            "overall_pae_status": "PAE Data Unavailable",
-            "conclusion": "No PAE matrix was available for domain analysis.",
-            "warnings": ["[!] WARNING: PAE matrix was not retrieved."],
-            "matrix": []
-        }
+        pae_res = make_unavailable_pae_result(len(scores))
 
-    # 4. Generate Dashboard (reuse computed analysis results; allow missing PAE)
+    # Reuse computed analysis results; allow missing PAE
     dashboard_path = output_dir / "dashboard.html"
     generate_dashboard(
         pdb_path=pdb_path,
@@ -101,13 +88,9 @@ def run_full_pipeline(
         pae_res=pae_res,
     )
 
-    # Compile Consolidated Warnings
     all_warnings = fetch_summary["warnings"] + plddt_res["warnings"] + pae_res["warnings"]
-
-    # Downstream Guidance
     downstream_rec = build_downstream_recommendation(plddt_res, pae_res)
 
-    # Return Consolidated Report
     return {
         "protein_metadata": {
             "entry_id": fetch_summary["entry_id"],
@@ -165,25 +148,32 @@ def print_formatted_report(report: Dict[str, Any]):
     print("-" * 72)
 
     print("Confidence Distribution:")
-    print(f"  - Very High (>=90)   : {dist['very_high_gt_90']['count']:4d} aa ({dist['very_high_gt_90']['percentage']:5.1f}%)")
-    print(f"  - Confident (70-90)  : {dist['confident_70_90']['count']:4d} aa ({dist['confident_70_90']['percentage']:5.1f}%)")
-    print(f"  - Low (50-70)        : {dist['low_50_70']['count']:4d} aa ({dist['low_50_70']['percentage']:5.1f}%)")
-    print(f"  - Very Low (<50/IDR) : {dist['very_low_lt_50']['count']:4d} aa ({dist['very_low_lt_50']['percentage']:5.1f}%)")
-    print(f"  * Total Folded (>=70): {dist['total_structured_ge_70']['count']:4d} aa ({dist['total_structured_ge_70']['percentage']:5.1f}%)")
+    for label, key in (
+        ("  - Very High (>=90)   :", "very_high_gt_90"),
+        ("  - Confident (70-90)  :", "confident_70_90"),
+        ("  - Low (50-70)        :", "low_50_70"),
+        ("  - Very Low (<50/IDR) :", "very_low_lt_50"),
+        ("  * Total Folded (>=70):", "total_structured_ge_70"),
+    ):
+        bucket = dist[key]
+        print(f"{label} {bucket['count']:4d} aa ({bucket['percentage']:5.1f}%)")
     print("-" * 72)
 
     print("Rigid Domain Breakdown:")
     if pae["detected_domains"]:
-        for d in pae["detected_domains"]:
-            print(f"  [{d['domain_id']}] Residues {d['start_res']:4d} - {d['end_res']:4d} ({d['length']:3d} aa) | Mean Intra-PAE: {d['mean_intra_pae']:4.1f} A | {d['status']}")
+        for domain in pae["detected_domains"]:
+            print(
+                f"  [{domain['domain_id']}] Residues {domain['start_res']:4d} - {domain['end_res']:4d} "
+                f"({domain['length']:3d} aa) | Mean Intra-PAE: {domain['mean_intra_pae']:4.1f} A | {domain['status']}"
+            )
     else:
         print("  No rigid domains detected (unstructured or continuous disorder).")
 
     if pae["inter_domain_flexibility"]:
         print("-" * 72)
         print("Inter-Domain Flexibility:")
-        for f in pae["inter_domain_flexibility"]:
-            print(f"  - {f['domain_pair']} {f['residue_spans']}: Mean PAE {f['mean_inter_pae']:.1f} A -> {f['flexibility_status']}")
+        for pair in pae["inter_domain_flexibility"]:
+            print(f"  - {pair['domain_pair']} {pair['residue_spans']}: Mean PAE {pair['mean_inter_pae']:.1f} A -> {pair['flexibility_status']}")
 
     if plddt["disordered_regions"]:
         print("-" * 72)
@@ -200,14 +190,14 @@ def print_formatted_report(report: Dict[str, Any]):
     if report["warnings"]:
         print("-" * 72)
         print("Warnings:")
-        for w in report["warnings"]:
-            print(f"  {w}")
+        for warning in report["warnings"]:
+            print(f"  {warning}")
 
     print("-" * 72)
     print("Generated Artifacts:")
-    for name, p_str in report["generated_artifacts"].items():
-        if p_str:
-            print(f"  - {name:<16}: {p_str}")
+    for name, artifact_path in report["generated_artifacts"].items():
+        if artifact_path:
+            print(f"  - {name:<16}: {artifact_path}")
     print("=" * 72)
 
 
@@ -246,7 +236,7 @@ def main():
         if args.json_out is not None:
             json_out_path = pathlib.Path(args.json_out)
             json_out_path.parent.mkdir(parents=True, exist_ok=True)
-            json_out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+            json_out_path.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
 
     except Exception as err:
         print(f"Error in pipeline: {err}", file=sys.stderr)

@@ -8,8 +8,13 @@ AlphaFold Protein Structure Database (https://alphafold.ebi.ac.uk).
 """
 
 import argparse
+import concurrent.futures
+import datetime
+import email.utils
+import gzip
 import http.client
 import json
+import math
 import os
 import pathlib
 import re
@@ -24,6 +29,8 @@ AFDB_API_BASE = "https://alphafold.ebi.ac.uk/api/prediction"
 USER_AGENT = "AlphaFoldDatabaseVisualizeSkill/1.0 (Biological Agent Workflow; standard-python)"
 UNIPROT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,20}$")
 SAFE_ENTRY_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
+RETRY_AFTER_STATUSES = frozenset({429, 503})
 
 
 def _configure_stdio() -> None:
@@ -34,6 +41,10 @@ def _configure_stdio() -> None:
                 stream.reconfigure(errors="replace")
             except Exception:
                 pass
+
+
+def _is_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool)
 
 
 def _validate_uniprot_id(uniprot_id: str) -> str:
@@ -71,9 +82,21 @@ def _parse_retry_after(err: urllib.error.HTTPError, default_delay: float) -> flo
     raw = err.headers.get("Retry-After")
     if raw is None:
         return default_delay
+    text = raw.strip()
     try:
-        return max(0.0, min(60.0, float(raw.strip())))
+        seconds = float(text)
+        if math.isfinite(seconds):
+            return max(0.0, min(60.0, seconds))
+        return default_delay
     except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(text)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        delta = (dt - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+        return max(0.0, min(60.0, delta))
+    except (TypeError, ValueError):
         return default_delay
 
 
@@ -84,24 +107,36 @@ def make_request(url: str, timeout: int = 30, max_retries: int = 3) -> bytes:
         raise ValueError(f"Unsupported or unsafe URL (HTTPS required): {url!r}")
     if isinstance(timeout, bool) or timeout <= 0:
         raise ValueError(f"timeout must be a positive number, got {timeout!r}")
-    if isinstance(max_retries, bool) or max_retries < 1:
+    if not _is_int(max_retries) or max_retries < 1:
         raise ValueError(f"max_retries must be >= 1, got {max_retries!r}")
 
-    req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT, "Accept": "*/*"})
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": USER_AGENT, "Accept": "*/*", "Accept-Encoding": "gzip"},
+    )
     delay = 1.0
     for attempt in range(max_retries):
         try:
             with urllib.request.urlopen(req, timeout=timeout) as response:
-                return response.read()
+                payload = response.read()
+                headers = getattr(response, "headers", None)
+                encoding = headers.get("Content-Encoding", "") if headers else ""
+                if "gzip" in encoding.lower():
+                    return gzip.decompress(payload)
+                return payload
         except urllib.error.HTTPError as err:
-            if err.code == 404:
-                raise FileNotFoundError(f"Resource not found at {url} (HTTP 404).") from err
-            if err.code in (429, 500, 502, 503, 504) and attempt < max_retries - 1:
-                sleep_time = _parse_retry_after(err, delay) if err.code in (429, 503) else delay
-                time.sleep(sleep_time)
-                delay *= 2.0
-                continue
-            raise RuntimeError(f"HTTP request failed with status {err.code}: {err.reason}") from err
+            try:
+                if err.code == 404:
+                    raise FileNotFoundError(f"Resource not found at {url} (HTTP 404).") from err
+                if err.code in RETRYABLE_HTTP_STATUSES and attempt < max_retries - 1:
+                    sleep_time = _parse_retry_after(err, delay) if err.code in RETRY_AFTER_STATUSES else delay
+                    err.close()
+                    time.sleep(sleep_time)
+                    delay *= 2.0
+                    continue
+                raise RuntimeError(f"HTTP request failed with status {err.code}: {err.reason}") from err
+            finally:
+                err.close()
         except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as err:
             if attempt < max_retries - 1:
                 time.sleep(delay)
@@ -111,24 +146,29 @@ def make_request(url: str, timeout: int = 30, max_retries: int = 3) -> bytes:
     raise RuntimeError(f"Failed to fetch {url} after {max_retries} attempts.")
 
 
+def _resolve_mock_metadata_path(sample_dir: pathlib.Path, clean_id: str, raw_id: str) -> pathlib.Path:
+    direct = sample_dir / f"AF-{clean_id}-F1-metadata.json"
+    if direct.exists():
+        return direct
+    if sample_dir.is_dir():
+        # Exact token match without glob wildcards to prevent glob injection
+        needle = f"-{clean_id}-"
+        candidates = sorted(
+            p for p in sample_dir.iterdir()
+            if p.name.endswith("-metadata.json") and needle in p.name.upper() and p.is_file()
+        )
+        if candidates:
+            return candidates[0]
+    raise FileNotFoundError(f"No synthetic mock data found for ID '{raw_id}' in {sample_dir}")
+
+
 def load_mock_prediction(uniprot_id: str, sample_dir: Optional[pathlib.Path] = None) -> Tuple[List[Dict[str, Any]], Dict[str, bytes]]:
     """Load synthetic fixture data for testing without internet access."""
     if sample_dir is None:
         sample_dir = pathlib.Path(__file__).resolve().parent.parent / "sample_data"
 
     clean_id = _validate_uniprot_id(uniprot_id).upper()
-    meta_path = sample_dir / f"AF-{clean_id}-F1-metadata.json"
-    if not meta_path.exists():
-        # Exact token match without glob wildcards to prevent glob injection
-        needle = f"-{clean_id}-"
-        candidates = sorted(
-            p for p in sample_dir.iterdir()
-            if p.is_file() and p.name.endswith("-metadata.json") and needle in p.name.upper()
-        ) if sample_dir.is_dir() else []
-        if candidates:
-            meta_path = candidates[0]
-        else:
-            raise FileNotFoundError(f"No synthetic mock data found for ID '{uniprot_id}' in {sample_dir}")
+    meta_path = _resolve_mock_metadata_path(sample_dir, clean_id, uniprot_id)
 
     meta_data = json.loads(meta_path.read_text(encoding="utf-8-sig"))
     if not isinstance(meta_data, list) or not meta_data or not isinstance(meta_data[0], dict):
@@ -136,17 +176,46 @@ def load_mock_prediction(uniprot_id: str, sample_dir: Optional[pathlib.Path] = N
     entry_id = _validate_entry_id(str(meta_data[0].get("entryId") or f"AF-{clean_id}-F1"))
 
     file_bytes: Dict[str, bytes] = {}
-    pdb_path = sample_dir / f"{entry_id}-model_v4.pdb"
-    if pdb_path.exists():
-        file_bytes["pdb"] = pdb_path.read_bytes()
-    cif_path = sample_dir / f"{entry_id}-model_v4.cif"
-    if cif_path.exists():
-        file_bytes["cif"] = cif_path.read_bytes()
-    pae_path = sample_dir / f"{entry_id}-predicted_aligned_error_v4.json"
-    if pae_path.exists():
-        file_bytes["pae"] = pae_path.read_bytes()
+    for key, filename in (
+        ("pdb", f"{entry_id}-model_v4.pdb"),
+        ("cif", f"{entry_id}-model_v4.cif"),
+        ("pae", f"{entry_id}-predicted_aligned_error_v4.json"),
+    ):
+        artifact_path = sample_dir / filename
+        if artifact_path.exists():
+            file_bytes[key] = artifact_path.read_bytes()
 
     return meta_data, file_bytes
+
+
+def _fetch_metadata_list(
+    clean_id: str,
+    *,
+    is_mock: bool,
+    timeout: int,
+) -> Tuple[List[Dict[str, Any]], Dict[str, bytes]]:
+    if is_mock:
+        return load_mock_prediction(clean_id)
+    api_url = f"{AFDB_API_BASE}/{urllib.parse.quote(clean_id, safe='')}"
+    try:
+        raw_json = make_request(api_url, timeout=timeout)
+        return json.loads(raw_json.decode("utf-8-sig")), {}
+    except FileNotFoundError:
+        raise ValueError(
+            f"UniProt ID '{clean_id}' was not found in the AlphaFold Database. "
+            f"Please verify that this is a valid UniProt accession at https://www.uniprot.org/uniprotkb/{clean_id}."
+        )
+    except Exception as err:
+        raise RuntimeError(f"Failed to query AlphaFold API for '{clean_id}': {err}") from err
+
+
+def _resolve_sequence_length(primary_entry: Dict[str, Any]) -> int:
+    seq_start = primary_entry.get("uniprotStart")
+    seq_end = primary_entry.get("uniprotEnd")
+    if _is_int(seq_start) and _is_int(seq_end) and seq_end >= seq_start:
+        return seq_end - seq_start + 1
+    seq_raw = primary_entry.get("uniprotSequence")
+    return len(seq_raw) if isinstance(seq_raw, str) else 0
 
 
 def fetch_alphafold_data(
@@ -170,22 +239,7 @@ def fetch_alphafold_data(
 
     warnings_list: List[str] = []
     is_mock = bool(mock) or clean_id.upper().startswith("SYNTH")
-
-    if is_mock:
-        metadata_list, mock_files = load_mock_prediction(clean_id)
-    else:
-        api_url = f"{AFDB_API_BASE}/{urllib.parse.quote(clean_id, safe='')}"
-        try:
-            raw_json = make_request(api_url, timeout=timeout)
-            metadata_list = json.loads(raw_json.decode("utf-8-sig"))
-        except FileNotFoundError:
-            raise ValueError(
-                f"UniProt ID '{clean_id}' was not found in the AlphaFold Database. "
-                f"Please verify that this is a valid UniProt accession at https://www.uniprot.org/uniprotkb/{clean_id}."
-            )
-        except Exception as err:
-            raise RuntimeError(f"Failed to query AlphaFold API for '{clean_id}': {err}") from err
-        mock_files = {}
+    metadata_list, mock_files = _fetch_metadata_list(clean_id, is_mock=is_mock, timeout=timeout)
 
     if not metadata_list or not isinstance(metadata_list, list):
         raise ValueError(f"No AlphaFold predictions available for UniProt ID '{clean_id}'.")
@@ -199,93 +253,76 @@ def fetch_alphafold_data(
     gene = str(primary_entry.get("gene") or "Unknown")
     protein_name = str(primary_entry.get("uniprotDescription") or "Unknown protein")
     organism = str(primary_entry.get("organismScientificName") or "Unknown organism")
-    seq_raw = primary_entry.get("uniprotSequence")
-    seq_str = seq_raw if isinstance(seq_raw, str) else ""
-    seq_start = primary_entry.get("uniprotStart")
-    seq_end = primary_entry.get("uniprotEnd")
-    if (
-        isinstance(seq_start, int) and not isinstance(seq_start, bool)
-        and isinstance(seq_end, int) and not isinstance(seq_end, bool)
-        and seq_end >= seq_start
-    ):
-        seq_len = seq_end - seq_start + 1
-    else:
-        seq_len = len(seq_str)
+    seq_len = _resolve_sequence_length(primary_entry)
 
-    # Multi-fragment check
     if len(metadata_list) > 1:
         frag_ids = [
             str(e.get("entryId") or "unknown")
             for e in metadata_list
             if isinstance(e, dict)
         ]
-        warn_msg = (
+        warnings_list.append(
             f"[!] WARNING: Large protein (>2700 residues or fragmented). Found {len(metadata_list)} "
             f"fragments ({', '.join(frag_ids)}). Processing primary fragment '{entry_id}'."
         )
-        warnings_list.append(warn_msg)
 
-    # Isoform check
     if clean_id.upper() != uniprot_accession.upper():
-        warn_msg = (
+        warnings_list.append(
             f"[!] WARNING: Query identifier '{clean_id}' resolved to canonical accession '{uniprot_accession}'."
         )
-        warnings_list.append(warn_msg)
 
-    # Save metadata JSON
     metadata_path = _safe_output_path(output_dir, f"{entry_id}-metadata.json")
     metadata_path.write_text(json.dumps(metadata_list, indent=2), encoding="utf-8")
 
     downloaded_files: Dict[str, str] = {"metadata": str(metadata_path)}
+    artifact_specs = [
+        ("cif", f"{entry_id}-model.cif", primary_entry.get("cifUrl"), ("cif", "both"), None, None),
+        ("pdb", f"{entry_id}-model.pdb", primary_entry.get("pdbUrl"), ("pdb", "both"), None, None),
+        (
+            "pae",
+            f"{entry_id}-predicted_aligned_error.json",
+            primary_entry.get("paeDocUrl"),
+            ("cif", "pdb", "both"),
+            "[!] WARNING: No mock PAE file available for this entry.",
+            "[!] WARNING: No PAE document URL provided in AlphaFold metadata.",
+        ),
+    ]
 
-    # Download structure file(s)
-    cif_url = primary_entry.get("cifUrl")
-    pdb_url = primary_entry.get("pdbUrl")
-    pae_url = primary_entry.get("paeDocUrl")
-
-    # 1. mmCIF
-    if file_format in ("cif", "both"):
-        if is_mock:
-            if "cif" in mock_files:
-                cif_dest = _safe_output_path(output_dir, f"{entry_id}-model.cif")
-                cif_dest.write_bytes(mock_files["cif"])
-                downloaded_files["cif"] = str(cif_dest)
-        elif isinstance(cif_url, str) and cif_url:
-            cif_dest = _safe_output_path(output_dir, f"{entry_id}-model.cif")
-            cif_data = make_request(cif_url, timeout=timeout)
-            cif_dest.write_bytes(cif_data)
-            downloaded_files["cif"] = str(cif_dest)
-
-    # 2. PDB
-    if file_format in ("pdb", "both"):
-        if is_mock:
-            if "pdb" in mock_files:
-                pdb_dest = _safe_output_path(output_dir, f"{entry_id}-model.pdb")
-                pdb_dest.write_bytes(mock_files["pdb"])
-                downloaded_files["pdb"] = str(pdb_dest)
-        elif isinstance(pdb_url, str) and pdb_url:
-            pdb_dest = _safe_output_path(output_dir, f"{entry_id}-model.pdb")
-            pdb_data = make_request(pdb_url, timeout=timeout)
-            pdb_dest.write_bytes(pdb_data)
-            downloaded_files["pdb"] = str(pdb_dest)
-
-    # 3. PAE JSON
     if is_mock:
-        if "pae" in mock_files:
-            pae_dest = _safe_output_path(output_dir, f"{entry_id}-predicted_aligned_error.json")
-            pae_dest.write_bytes(mock_files["pae"])
-            downloaded_files["pae"] = str(pae_dest)
-        else:
-            warnings_list.append("[!] WARNING: No mock PAE file available for this entry.")
-    elif isinstance(pae_url, str) and pae_url:
-        pae_dest = _safe_output_path(output_dir, f"{entry_id}-predicted_aligned_error.json")
-        pae_data = make_request(pae_url, timeout=timeout)
-        pae_dest.write_bytes(pae_data)
-        downloaded_files["pae"] = str(pae_dest)
+        for key, filename, _url, allowed_formats, missing_mock_warn, _missing_live_warn in artifact_specs:
+            if file_format not in allowed_formats:
+                continue
+            if key in mock_files:
+                dest = _safe_output_path(output_dir, filename)
+                dest.write_bytes(mock_files[key])
+                downloaded_files[key] = str(dest)
+            elif missing_mock_warn:
+                warnings_list.append(missing_mock_warn)
     else:
-        warnings_list.append("[!] WARNING: No PAE document URL provided in AlphaFold metadata.")
+        live_targets: List[Tuple[str, pathlib.Path, str]] = []
+        for key, filename, url, allowed_formats, _missing_mock_warn, missing_live_warn in artifact_specs:
+            if file_format not in allowed_formats:
+                continue
+            if isinstance(url, str) and url:
+                live_targets.append((key, _safe_output_path(output_dir, filename), url))
+            elif missing_live_warn:
+                warnings_list.append(missing_live_warn)
 
-    summary = {
+        if len(live_targets) == 1:
+            key, dest, url = live_targets[0]
+            dest.write_bytes(make_request(url, timeout=timeout))
+            downloaded_files[key] = str(dest)
+        elif len(live_targets) > 1:
+            with concurrent.futures.ThreadPoolExecutor(max_workers=len(live_targets)) as pool:
+                futures = [
+                    (key, dest, pool.submit(make_request, url, timeout=timeout))
+                    for key, dest, url in live_targets
+                ]
+                for key, dest, future in futures:
+                    dest.write_bytes(future.result())
+                    downloaded_files[key] = str(dest)
+
+    return {
         "entry_id": entry_id,
         "uniprot_accession": uniprot_accession,
         "gene": gene,
@@ -296,7 +333,32 @@ def fetch_alphafold_data(
         "files": downloaded_files,
         "warnings": warnings_list
     }
-    return summary
+
+
+def _print_fetch_summary(summary: Dict[str, Any]) -> None:
+    print("=" * 72)
+    print("AlphaFold Database Retrieval Summary")
+    print("=" * 72)
+    print(f"Entry ID:           {summary['entry_id']}")
+    print(f"UniProt Accession:  {summary['uniprot_accession']}")
+    print(f"Gene Symbol:        {summary['gene']}")
+    print(f"Protein Name:       {summary['protein_name']}")
+    print(f"Organism:           {summary['organism']}")
+    print(f"Sequence Length:    {summary['sequence_length']} residues")
+    global_metric = summary["global_metric_value"]
+    if isinstance(global_metric, (int, float)) and not isinstance(global_metric, bool):
+        print(f"Global Mean pLDDT:  {global_metric:.2f}")
+    print("-" * 72)
+    print("Downloaded Files:")
+    for key, path_str in summary["files"].items():
+        print(f"  - {key.upper():<10}: {path_str}")
+
+    if summary["warnings"]:
+        print("-" * 72)
+        print("Warnings:")
+        for warning in summary["warnings"]:
+            print(f"  {warning}")
+    print("=" * 72)
 
 
 def main():
@@ -306,7 +368,7 @@ def main():
     )
     parser.add_argument("uniprot_id", type=str, help="UniProt Accession ID (e.g. P00520, P04637, SYNTH01)")
     parser.add_argument("-o", "--output-dir", type=str, required=True, help="Output directory for downloaded files")
-    parser.add_argument("--format", choices=["cif", "pdb", "both"], default="both", help="Structure file format")
+    parser.add_argument("--format", choices=["cif", "pdb", "both"], default="both", help="Structure format")
     parser.add_argument("--mock", action="store_true", help="Use local synthetic mock data instead of live network")
     parser.add_argument("--timeout", type=int, default=30, help="Network timeout in seconds")
     parser.add_argument("--json-out", type=str, default=None, help="Optional path to write execution summary JSON")
@@ -328,35 +390,12 @@ def main():
             mock=args.mock,
             timeout=args.timeout
         )
-
-        print("=" * 72)
-        print("AlphaFold Database Retrieval Summary")
-        print("=" * 72)
-        print(f"Entry ID:           {summary['entry_id']}")
-        print(f"UniProt Accession:  {summary['uniprot_accession']}")
-        print(f"Gene Symbol:        {summary['gene']}")
-        print(f"Protein Name:       {summary['protein_name']}")
-        print(f"Organism:           {summary['organism']}")
-        print(f"Sequence Length:    {summary['sequence_length']} residues")
-        gmv = summary["global_metric_value"]
-        if isinstance(gmv, (int, float)) and not isinstance(gmv, bool):
-            print(f"Global Mean pLDDT:  {gmv:.2f}")
-        print("-" * 72)
-        print("Downloaded Files:")
-        for key, path_str in summary["files"].items():
-            print(f"  - {key.upper():<10}: {path_str}")
-
-        if summary["warnings"]:
-            print("-" * 72)
-            print("Warnings:")
-            for w in summary["warnings"]:
-                print(f"  {w}")
-        print("=" * 72)
+        _print_fetch_summary(summary)
 
         if args.json_out is not None:
             json_out_path = pathlib.Path(args.json_out)
             json_out_path.parent.mkdir(parents=True, exist_ok=True)
-            json_out_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+            json_out_path.write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
 
     except Exception as err:
         print(f"Error: {err}", file=sys.stderr)

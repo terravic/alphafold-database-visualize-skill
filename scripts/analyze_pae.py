@@ -8,11 +8,31 @@ inter-domain flexibility, and provides structural conclusions for downstream mod
 """
 
 import argparse
+import itertools
 import json
 import math
 import pathlib
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
+
+# AlphaFold's standard PAE scale cap in Angstroms when max_predicted_aligned_error is omitted.
+DEFAULT_MAX_PAE = 31.75
+PAE_UNAVAILABLE_STATUS = "PAE Data Unavailable"
+
+
+def make_unavailable_pae_result(sequence_length: int) -> Dict[str, Any]:
+    """Return canonical PAE analysis payload when no PAE matrix was retrieved."""
+    return {
+        "sequence_length": sequence_length,
+        "max_pae_scale": DEFAULT_MAX_PAE,
+        "detected_domains": [],
+        "domain_count": 0,
+        "inter_domain_flexibility": [],
+        "overall_pae_status": PAE_UNAVAILABLE_STATUS,
+        "conclusion": "No PAE matrix was available for domain analysis.",
+        "warnings": ["[!] WARNING: PAE matrix was not retrieved."],
+        "matrix": [],
+    }
 
 
 def _configure_stdio() -> None:
@@ -33,7 +53,7 @@ def _is_positive_int(val: Any) -> bool:
     return not isinstance(val, bool) and isinstance(val, int) and val >= 1
 
 
-def _parse_max_pae(raw: Any, default: float = 31.75) -> float:
+def _parse_max_pae(raw: Any, default: float = DEFAULT_MAX_PAE) -> float:
     if raw is None:
         return default
     if not _is_finite_number(raw):
@@ -45,19 +65,34 @@ def _validate_pae_matrix(matrix: Any, source: Any) -> List[List[float]]:
     if not isinstance(matrix, list) or len(matrix) == 0:
         raise ValueError(f"PAE matrix must be a non-empty 2D list in {source}")
     n = len(matrix)
-    validated: List[List[float]] = []
+    isfinite = math.isfinite
     for row_idx, row in enumerate(matrix):
         if not isinstance(row, list) or len(row) != n:
             raise ValueError(
                 f"PAE matrix must be a square {n}x{n} list in {source} (row {row_idx} invalid)"
             )
-        out_row: List[float] = []
-        for val in row:
-            if not _is_finite_number(val):
+        for col_idx, val in enumerate(row):
+            if type(val) is float:
+                if not isfinite(val):
+                    raise ValueError(f"Non-finite PAE value {val!r} in {source}")
+            elif type(val) is int:
+                row[col_idx] = float(val)
+            elif not isinstance(val, bool) and isinstance(val, (int, float)) and isfinite(val):
+                row[col_idx] = float(val)
+            else:
                 raise ValueError(f"Non-finite PAE value {val!r} in {source}")
-            out_row.append(float(val))
-        validated.append(out_row)
-    return validated
+    return matrix
+
+
+def _parse_pae_object(entry: Dict[str, Any], source: pathlib.Path) -> Tuple[List[List[float]], float]:
+    """Parse a PAE dict in either 2D matrix format or parallel-array flattened format."""
+    if "predicted_aligned_error" in entry:
+        matrix = _validate_pae_matrix(entry["predicted_aligned_error"], source)
+        max_pae = _parse_max_pae(entry.get("max_predicted_aligned_error"))
+        return matrix, max_pae
+    if "residue1" in entry and "residue2" in entry and "distance" in entry:
+        return parse_flattened_pae_dict(entry)
+    raise ValueError(f"Unrecognized PAE JSON schema in {source}")
 
 
 def parse_pae_file(pae_path: pathlib.Path) -> Tuple[List[List[float]], float]:
@@ -66,70 +101,59 @@ def parse_pae_file(pae_path: pathlib.Path) -> Tuple[List[List[float]], float]:
     Returns (matrix, max_pae).
     """
     pae_path = pathlib.Path(pae_path).resolve()
-    if not pae_path.exists():
+    try:
+        with pae_path.open("r", encoding="utf-8-sig") as f:
+            payload = json.load(f)
+    except FileNotFoundError:
         raise FileNotFoundError(f"PAE file not found: {pae_path}")
 
-    data = json.loads(pae_path.read_text(encoding="utf-8-sig"))
-
-    # Format 1: list of dicts (AFDB v4 standard or list-wrapped v1/v2)
-    if isinstance(data, list) and len(data) > 0:
-        item = data[0]
-        if not isinstance(item, dict):
-            raise ValueError(f"Expected PAE JSON object in {pae_path}, got {type(item).__name__}")
-        if "predicted_aligned_error" in item:
-            matrix = _validate_pae_matrix(item["predicted_aligned_error"], pae_path)
-            max_pae = _parse_max_pae(item.get("max_predicted_aligned_error"))
-            return matrix, max_pae
-        if (
-            isinstance(item.get("residue1"), list)
-            and isinstance(item.get("residue2"), list)
-            and isinstance(item.get("distance"), list)
+    if isinstance(payload, list) and payload:
+        first = payload[0]
+        if not isinstance(first, dict):
+            raise ValueError(f"Expected PAE JSON object in {pae_path}, got {type(first).__name__}")
+        if "predicted_aligned_error" in first or (
+            isinstance(first.get("residue1"), list)
+            and isinstance(first.get("residue2"), list)
+            and isinstance(first.get("distance"), list)
         ):
-            return parse_flattened_pae_dict(item)
-        if "distance" in item or ("residue1" in item and "residue2" in item):
-            return parse_flattened_pae_list(data)
+            return _parse_pae_object(first, pae_path)
+        if "distance" in first or ("residue1" in first and "residue2" in first):
+            return parse_flattened_pae_list(payload)
+        raise ValueError(f"Unrecognized PAE JSON schema in {pae_path}")
 
-    # Format 2: single dict
-    if isinstance(data, dict):
-        if "predicted_aligned_error" in data:
-            matrix = _validate_pae_matrix(data["predicted_aligned_error"], pae_path)
-            max_pae = _parse_max_pae(data.get("max_predicted_aligned_error"))
-            return matrix, max_pae
-        if "residue1" in data and "residue2" in data and "distance" in data:
-            return parse_flattened_pae_dict(data)
+    if isinstance(payload, dict):
+        return _parse_pae_object(payload, pae_path)
 
     raise ValueError(f"Unrecognized PAE JSON schema in {pae_path}")
 
 
 def parse_flattened_pae_dict(data: Dict[str, Any]) -> Tuple[List[List[float]], float]:
     """Parse flattened dictionary with parallel arrays residue1, residue2, distance."""
-    r1 = data.get("residue1")
-    r2 = data.get("residue2")
-    dist = data.get("distance")
-    if not (isinstance(r1, list) and isinstance(r2, list) and isinstance(dist, list)):
+    residue1_list = data.get("residue1")
+    residue2_list = data.get("residue2")
+    distances = data.get("distance")
+    if not (isinstance(residue1_list, list) and isinstance(residue2_list, list) and isinstance(distances, list)):
         raise ValueError("Flattened PAE dict requires list fields 'residue1', 'residue2', and 'distance'.")
-    if not r1 or len(r1) != len(r2) or len(r1) != len(dist):
+    if not residue1_list or len(residue1_list) != len(residue2_list) or len(residue1_list) != len(distances):
         raise ValueError("Flattened PAE arrays 'residue1', 'residue2', and 'distance' must be non-empty and equal length.")
 
     max_r = 0
     max_dist = 0.0
-    for i, j, d in zip(r1, r2, dist):
-        if not (_is_positive_int(i) and _is_positive_int(j)):
-            raise ValueError(f"PAE residue indices must be integers >= 1, got ({i!r}, {j!r}).")
-        if not _is_finite_number(d):
-            raise ValueError(f"PAE distance must be a finite number, got {d!r}.")
-        if i > max_r:
-            max_r = i
-        if j > max_r:
-            max_r = j
-        if float(d) > max_dist:
-            max_dist = float(d)
+    for res1, res2, dist in zip(residue1_list, residue2_list, distances):
+        if not (_is_positive_int(res1) and _is_positive_int(res2)):
+            raise ValueError(f"PAE residue indices must be integers >= 1, got ({res1!r}, {res2!r}).")
+        if not _is_finite_number(dist):
+            raise ValueError(f"PAE distance must be a finite number, got {dist!r}.")
+        dist_val = float(dist)
+        max_r = max(max_r, res1, res2)
+        if dist_val > max_dist:
+            max_dist = dist_val
 
     matrix = [[0.0] * max_r for _ in range(max_r)]
-    for i, j, d in zip(r1, r2, dist):
-        matrix[i - 1][j - 1] = float(d)
+    for res1, res2, dist in zip(residue1_list, residue2_list, distances):
+        matrix[res1 - 1][res2 - 1] = float(dist)
 
-    default_max = max_dist if max_dist > 0 else 31.75
+    default_max = max_dist if max_dist > 0 else DEFAULT_MAX_PAE
     max_pae = _parse_max_pae(data.get("max_predicted_aligned_error"), default=default_max)
     return matrix, max_pae
 
@@ -139,31 +163,79 @@ def parse_flattened_pae_list(data: List[Dict[str, Any]]) -> Tuple[List[List[floa
     if not data:
         raise ValueError("Empty PAE triplet list provided.")
     max_r = 0
-    triplets: List[Tuple[int, int, float]] = []
     max_dist = 0.0
     for item in data:
         if not isinstance(item, dict):
             raise ValueError(f"Expected dict entry in PAE triplet list, got {type(item).__name__}")
-        r1 = item.get("residue1")
-        r2 = item.get("residue2")
-        d = item.get("distance", 0.0)
-        if not (_is_positive_int(r1) and _is_positive_int(r2)):
-            raise ValueError(f"PAE residue indices must be integers >= 1, got ({r1!r}, {r2!r}).")
-        if not _is_finite_number(d):
-            raise ValueError(f"PAE distance must be a finite number, got {d!r}.")
-        df = float(d)
-        triplets.append((r1, r2, df))
-        if r1 > max_r:
-            max_r = r1
-        if r2 > max_r:
-            max_r = r2
-        if df > max_dist:
-            max_dist = df
+        res1 = item.get("residue1")
+        res2 = item.get("residue2")
+        dist = item.get("distance", 0.0)
+        if not (_is_positive_int(res1) and _is_positive_int(res2)):
+            raise ValueError(f"PAE residue indices must be integers >= 1, got ({res1!r}, {res2!r}).")
+        if not _is_finite_number(dist):
+            raise ValueError(f"PAE distance must be a finite number, got {dist!r}.")
+        dist_val = float(dist)
+        max_r = max(max_r, res1, res2)
+        if dist_val > max_dist:
+            max_dist = dist_val
 
     matrix = [[0.0] * max_r for _ in range(max_r)]
-    for r1, r2, df in triplets:
-        matrix[r1 - 1][r2 - 1] = df
-    return matrix, max_dist if max_dist > 0 else 31.75
+    for item in data:
+        matrix[item["residue1"] - 1][item["residue2"] - 1] = float(item.get("distance", 0.0))
+    return matrix, max_dist if max_dist > 0 else DEFAULT_MAX_PAE
+
+
+def _block_sum(matrix: List[List[float]], r_start: int, r_end: int, c_start: int, c_end: int) -> float:
+    return sum(sum(row[c_start:c_end]) for row in matrix[r_start:r_end])
+
+
+def _sym_block_mean(matrix: List[List[float]], r_start: int, r_end: int, c_start: int, c_end: int) -> float:
+    """Mean of the symmetrized PAE submatrix without allocating a duplicate NxN matrix."""
+    area = (r_end - r_start) * (c_end - c_start)
+    if r_start == c_start and r_end == c_end:
+        return _block_sum(matrix, r_start, r_end, r_start, r_end) / area
+    total = _block_sum(matrix, r_start, r_end, c_start, c_end) + _block_sum(matrix, c_start, c_end, r_start, r_end)
+    return 0.5 * total / area
+
+
+def _make_domain(domain_id: str, start_res: int, end_res: int, mean_intra: float, status: str) -> Dict[str, Any]:
+    return {
+        "domain_id": domain_id,
+        "start_res": start_res,
+        "end_res": end_res,
+        "length": end_res - start_res + 1,
+        "mean_intra_pae": round(mean_intra, 2),
+        "status": status,
+    }
+
+
+def _find_boundary_peaks(scores: List[float], window: int, threshold: float = 7.0) -> List[int]:
+    n = len(scores)
+    half_win = window // 2
+    peaks: List[int] = []
+    for i in range(window, n - window):
+        if scores[i] <= threshold:
+            continue
+        if scores[i] == max(scores[max(0, i - half_win) : min(n, i + half_win + 1)]):
+            peaks.append(i)
+    return peaks
+
+
+def _classify_inter_domain_pae(mean_cross: float, inter_threshold: float) -> Tuple[str, str]:
+    if mean_cross >= inter_threshold:
+        return (
+            "Highly Flexible / Dynamic (Independent Orientation)",
+            "Model each domain independently; relative orientation is uncertain.",
+        )
+    if mean_cross <= 8.0:
+        return (
+            "Rigidly Packed / Fixed Relative Orientation",
+            "Domains form a rigid quaternary-like interface.",
+        )
+    return (
+        "Moderately Flexible / Intermediate Coupling",
+        "Partial interface contact with possible hinge mobility.",
+    )
 
 
 def detect_domain_boundaries(
@@ -179,174 +251,109 @@ def detect_domain_boundaries(
     if n == 0:
         return [], []
     if n < min_domain_size:
-        # Too short for multi-domain segmentation
-        mean_intra = sum(sum(row) for row in matrix) / (n * n) if n > 0 else 0.0
+        mean_intra = sum(sum(row) for row in matrix) / (n * n)
         if mean_intra <= intra_threshold:
-            return [{
-                "domain_id": "D1",
-                "start_res": 1,
-                "end_res": n,
-                "length": n,
-                "mean_intra_pae": round(mean_intra, 2),
-                "status": "Rigid Domain"
-            }], []
-        else:
-            return [], []
+            return [_make_domain("D1", 1, n, mean_intra, "Rigid Domain")], []
+        return [], []
 
-    # Symmetrized matrix
-    sym = [[(matrix[i][j] + matrix[j][i]) / 2.0 for j in range(n)] for i in range(n)]
-
-    # Compute boundary score along diagonal
     window = min(20, max(8, n // 10))
+    window_area = window * window
+    diag_means = [
+        _block_sum(matrix, k, k + window, k, k + window) / window_area
+        for k in range(n - window + 1)
+    ]
+
     boundary_scores = [0.0] * n
-    
     for i in range(window, n - window):
-        # Block before: [i - window : i, i - window : i]
-        # Block after:  [i : i + window, i : i + window]
-        # Cross block:  [i - window : i, i : i + window]
-        intra1 = sum(sym[r1][r2] for r1 in range(i - window, i) for r2 in range(i - window, i)) / (window * window)
-        intra2 = sum(sym[r1][r2] for r1 in range(i, i + window) for r2 in range(i, i + window)) / (window * window)
-        cross = sum(sym[r1][r2] for r1 in range(i - window, i) for r2 in range(i, i + window)) / (window * window)
+        intra1 = diag_means[i - window]
+        intra2 = diag_means[i]
+        cross = _sym_block_mean(matrix, i - window, i, i, i + window)
         # Score is high when intra is low and cross is high
         boundary_scores[i] = cross - (intra1 + intra2) / 2.0
 
-    # Find peaks in boundary scores
-    candidate_splits: List[int] = []
-    threshold = 7.0
-    for i in range(window, n - window):
-        if boundary_scores[i] > threshold:
-            if boundary_scores[i] == max(boundary_scores[max(0, i - window // 2) : min(n, i + window // 2 + 1)]):
-                candidate_splits.append(i)
+    split_points = [0] + _find_boundary_peaks(boundary_scores, window) + [n]
+    raw_segments = [
+        (s_start, s_end)
+        for s_start, s_end in zip(split_points, split_points[1:])
+        if s_end - s_start >= min_domain_size
+    ]
 
-    # Convert split points to segments
-    split_points = [0] + candidate_splits + [n]
-    raw_segments: List[Tuple[int, int]] = []
-    for s_idx in range(len(split_points) - 1):
-        s_start = split_points[s_idx]
-        s_end = split_points[s_idx + 1]
-        if s_end - s_start >= min_domain_size:
-            raw_segments.append((s_start, s_end))
-
-    # Evaluate each segment for internal rigidity
     domains: List[Dict[str, Any]] = []
-    d_count = 1
     for s_start, s_end in raw_segments:
-        seg_len = s_end - s_start
-        intra_vals = [sym[r1][r2] for r1 in range(s_start, s_end) for r2 in range(s_start, s_end)]
-        mean_intra = sum(intra_vals) / len(intra_vals) if intra_vals else 0.0
-        
+        mean_intra = _sym_block_mean(matrix, s_start, s_end, s_start, s_end)
         if mean_intra <= intra_threshold:
-            domains.append({
-                "domain_id": f"D{d_count}",
-                "start_res": s_start + 1,
-                "end_res": s_end,
-                "length": seg_len,
-                "mean_intra_pae": round(mean_intra, 2),
-                "status": "Rigid Core Domain"
-            })
-            d_count += 1
+            status = "Rigid Core Domain"
         elif mean_intra <= intra_threshold + 3.0:
-            domains.append({
-                "domain_id": f"D{d_count}",
-                "start_res": s_start + 1,
-                "end_res": s_end,
-                "length": seg_len,
-                "mean_intra_pae": round(mean_intra, 2),
-                "status": "Semi-Flexible Domain"
-            })
-            d_count += 1
+            status = "Semi-Flexible Domain"
+        else:
+            continue
+        domains.append(_make_domain(f"D{len(domains) + 1}", s_start + 1, s_end, mean_intra, status))
 
-    # If no split domains passed, check if whole protein is a single rigid domain
     if not domains:
-        total_intra = sum(sum(row) for row in sym) / (n * n)
+        total_intra = sum(sum(row) for row in matrix) / (n * n)
         if total_intra <= intra_threshold + 2.0:
-            domains.append({
-                "domain_id": "D1",
-                "start_res": 1,
-                "end_res": n,
-                "length": n,
-                "mean_intra_pae": round(total_intra, 2),
-                "status": "Single Global Rigid Domain"
-            })
+            domains.append(_make_domain("D1", 1, n, total_intra, "Single Global Rigid Domain"))
 
-    # Evaluate pairwise inter-domain flexibility
     inter_flexibility: List[Dict[str, Any]] = []
-    for i in range(len(domains)):
-        for j in range(i + 1, len(domains)):
-            d1 = domains[i]
-            d2 = domains[j]
-            d1_range = range(d1["start_res"] - 1, d1["end_res"])
-            d2_range = range(d2["start_res"] - 1, d2["end_res"])
-            
-            cross_vals = [sym[r1][r2] for r1 in d1_range for r2 in d2_range]
-            mean_cross = sum(cross_vals) / len(cross_vals) if cross_vals else 31.75
-            
-            if mean_cross >= inter_threshold:
-                flex_status = "Highly Flexible / Dynamic (Independent Orientation)"
-                recommendation = "Model each domain independently; relative orientation is uncertain."
-            elif mean_cross <= 8.0:
-                flex_status = "Rigidly Packed / Fixed Relative Orientation"
-                recommendation = "Domains form a rigid quaternary-like interface."
-            else:
-                flex_status = "Moderately Flexible / Intermediate Coupling"
-                recommendation = "Partial interface contact with possible hinge mobility."
-                
-            inter_flexibility.append({
-                "domain_pair": f"{d1['domain_id']} - {d2['domain_id']}",
-                "residue_spans": f"({d1['start_res']}-{d1['end_res']}) vs ({d2['start_res']}-{d2['end_res']})",
-                "mean_inter_pae": round(mean_cross, 2),
-                "flexibility_status": flex_status,
-                "recommendation": recommendation
-            })
+    for d1, d2 in itertools.combinations(domains, 2):
+        mean_cross = _sym_block_mean(matrix, d1["start_res"] - 1, d1["end_res"], d2["start_res"] - 1, d2["end_res"])
+        flex_status, recommendation = _classify_inter_domain_pae(mean_cross, inter_threshold)
+        inter_flexibility.append({
+            "domain_pair": f"{d1['domain_id']} - {d2['domain_id']}",
+            "residue_spans": f"({d1['start_res']}-{d1['end_res']}) vs ({d2['start_res']}-{d2['end_res']})",
+            "mean_inter_pae": round(mean_cross, 2),
+            "flexibility_status": flex_status,
+            "recommendation": recommendation,
+        })
 
     return domains, inter_flexibility
+
+
+def _summarize_pae_architecture(
+    domains: List[Dict[str, Any]],
+    inter_flex: List[Dict[str, Any]],
+) -> Tuple[str, str, List[str]]:
+    if not domains:
+        return (
+            "Unstructured / Disordered (No Rigid Domains Detected)",
+            "No well-defined rigid domains were detected in the PAE matrix. The structure exhibits "
+            "high positional uncertainty across residues, indicative of intrinsic disorder.",
+            [
+                "[!] EXPLICIT PAE WARNING: Lack of rigid domain structure. Downstream alignment, "
+                "domain searching, and docking are not recommended."
+            ],
+        )
+    if len(domains) == 1:
+        domain = domains[0]
+        return (
+            "Single Compact Monolithic Domain",
+            f"The protein behaves as a single coherent rigid unit spanning residues {domain['start_res']}-{domain['end_res']} "
+            f"with high internal alignment certainty (mean intra-domain PAE: {domain['mean_intra_pae']:.1f} A).",
+            [],
+        )
+    if any("Flexible" in pair["flexibility_status"] for pair in inter_flex):
+        return (
+            f"Multi-Domain Architecture ({len(domains)} Domains) with Flexible Inter-Domain Linkers",
+            f"The structure partitions into {len(domains)} distinct rigid domains connected by flexible linkers. "
+            f"While individual domains have confident internal geometry, their relative global orientation is variable.",
+            [],
+        )
+    return (
+        f"Rigid Multi-Domain Assembly ({len(domains)} Domains)",
+        f"The structure consists of {len(domains)} tightly coupled domains with fixed relative orientation "
+        f"and well-defined inter-domain interfaces.",
+        [],
+    )
 
 
 def analyze_pae_matrix(pae_path: pathlib.Path) -> Dict[str, Any]:
     """Analyze PAE matrix file and produce structured domain & flexibility metrics."""
     matrix, max_pae = parse_pae_file(pae_path)
-    seq_len = len(matrix)
-    if seq_len == 0:
-        raise ValueError("Empty PAE matrix provided.")
-
     domains, inter_flex = detect_domain_boundaries(matrix)
-
-    # Formulate overall conclusion
-    warnings_list: List[str] = []
-    if not domains:
-        overall_status = "Unstructured / Disordered (No Rigid Domains Detected)"
-        conclusion = (
-            "No well-defined rigid domains were detected in the PAE matrix. The structure exhibits "
-            "high positional uncertainty across residues, indicative of intrinsic disorder."
-        )
-        warnings_list.append(
-            "[!] EXPLICIT PAE WARNING: Lack of rigid domain structure. Downstream alignment, "
-            "domain searching, and docking are not recommended."
-        )
-    elif len(domains) == 1:
-        overall_status = "Single Compact Monolithic Domain"
-        d = domains[0]
-        conclusion = (
-            f"The protein behaves as a single coherent rigid unit spanning residues {d['start_res']}-{d['end_res']} "
-            f"with high internal alignment certainty (mean intra-domain PAE: {d['mean_intra_pae']:.1f} A)."
-        )
-    else:
-        flexible_pairs = [p for p in inter_flex if "Flexible" in p["flexibility_status"]]
-        if flexible_pairs:
-            overall_status = f"Multi-Domain Architecture ({len(domains)} Domains) with Flexible Inter-Domain Linkers"
-            conclusion = (
-                f"The structure partitions into {len(domains)} distinct rigid domains connected by flexible linkers. "
-                f"While individual domains have confident internal geometry, their relative global orientation is variable."
-            )
-        else:
-            overall_status = f"Rigid Multi-Domain Assembly ({len(domains)} Domains)"
-            conclusion = (
-                f"The structure consists of {len(domains)} tightly coupled domains with fixed relative orientation "
-                f"and well-defined inter-domain interfaces."
-            )
+    overall_status, conclusion, warnings_list = _summarize_pae_architecture(domains, inter_flex)
 
     return {
-        "sequence_length": seq_len,
+        "sequence_length": len(matrix),
         "max_pae_scale": max_pae,
         "detected_domains": domains,
         "domain_count": len(domains),
@@ -356,6 +363,42 @@ def analyze_pae_matrix(pae_path: pathlib.Path) -> Dict[str, Any]:
         "warnings": warnings_list,
         "matrix": matrix
     }
+
+
+def _print_pae_report(analysis: Dict[str, Any]) -> None:
+    print("=" * 72)
+    print("AlphaFold Predicted Aligned Error (PAE) & Domain Analysis")
+    print("=" * 72)
+    print(f"Sequence Length:       {analysis['sequence_length']} residues")
+    print(f"Detected Domains:      {analysis['domain_count']}")
+    print(f"Overall Architecture:  {analysis['overall_pae_status']}")
+    print("-" * 72)
+    print("Rigid Domain Breakdown:")
+    if analysis["detected_domains"]:
+        for domain in analysis["detected_domains"]:
+            print(
+                f"  [{domain['domain_id']}] Residues {domain['start_res']:4d} - {domain['end_res']:4d} "
+                f"({domain['length']:3d} aa) | Mean Intra-PAE: {domain['mean_intra_pae']:4.1f} A | {domain['status']}"
+            )
+    else:
+        print("  None detected (no rigid domain blocks found).")
+
+    if analysis["inter_domain_flexibility"]:
+        print("-" * 72)
+        print("Inter-Domain Flexibility Analysis:")
+        for pair in analysis["inter_domain_flexibility"]:
+            print(f"  - Pair {pair['domain_pair']} {pair['residue_spans']}: Mean PAE = {pair['mean_inter_pae']:4.1f} A")
+            print(f"    Assessment:     {pair['flexibility_status']}")
+            print(f"    Recommendation: {pair['recommendation']}")
+
+    print("-" * 72)
+    print(f"PAE Structural Conclusion: {analysis['conclusion']}")
+
+    if analysis["warnings"]:
+        print("-" * 72)
+        for warning in analysis["warnings"]:
+            print(warning)
+    print("=" * 72)
 
 
 def main():
@@ -373,49 +416,15 @@ def main():
         parser.error("--json-out must be a non-empty file path when specified.")
 
     try:
-        pae_path = pathlib.Path(args.pae_file)
-        res = analyze_pae_matrix(pae_path)
-
-        print("=" * 72)
-        print("AlphaFold Predicted Aligned Error (PAE) & Domain Analysis")
-        print("=" * 72)
-        print(f"Sequence Length:       {res['sequence_length']} residues")
-        print(f"Detected Domains:      {res['domain_count']}")
-        print(f"Overall Architecture:  {res['overall_pae_status']}")
-        print("-" * 72)
-        print("Rigid Domain Breakdown:")
-        if res["detected_domains"]:
-            for d in res["detected_domains"]:
-                print(
-                    f"  [{d['domain_id']}] Residues {d['start_res']:4d} - {d['end_res']:4d} "
-                    f"({d['length']:3d} aa) | Mean Intra-PAE: {d['mean_intra_pae']:4.1f} A | {d['status']}"
-                )
-        else:
-            print("  None detected (no rigid domain blocks found).")
-
-        if res["inter_domain_flexibility"]:
-            print("-" * 72)
-            print("Inter-Domain Flexibility Analysis:")
-            for f in res["inter_domain_flexibility"]:
-                print(f"  - Pair {f['domain_pair']} {f['residue_spans']}: Mean PAE = {f['mean_inter_pae']:4.1f} A")
-                print(f"    Assessment:     {f['flexibility_status']}")
-                print(f"    Recommendation: {f['recommendation']}")
-
-        print("-" * 72)
-        print(f"PAE Structural Conclusion: {res['conclusion']}")
-
-        if res["warnings"]:
-            print("-" * 72)
-            for w in res["warnings"]:
-                print(w)
-        print("=" * 72)
+        analysis = analyze_pae_matrix(pathlib.Path(args.pae_file))
+        _print_pae_report(analysis)
 
         if args.json_out is not None:
             # Exclude full NxN matrix from summary JSON to keep it lightweight
-            summary_dict = {k: v for k, v in res.items() if k != "matrix"}
+            summary_dict = {k: v for k, v in analysis.items() if k != "matrix"}
             json_out_path = pathlib.Path(args.json_out)
             json_out_path.parent.mkdir(parents=True, exist_ok=True)
-            json_out_path.write_text(json.dumps(summary_dict, indent=2), encoding="utf-8")
+            json_out_path.write_text(json.dumps(summary_dict, indent=2, allow_nan=False), encoding="utf-8")
 
     except Exception as err:
         print(f"Error: {err}", file=sys.stderr)

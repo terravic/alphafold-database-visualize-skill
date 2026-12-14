@@ -11,6 +11,7 @@ profile with domain and IDR tracks, domain breakdown, and downstream guidance.
 """
 
 import argparse
+import configparser
 import html
 import json
 import math
@@ -20,19 +21,68 @@ import platform
 import re
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Optional, Tuple
 
 # Import local analysis helpers
-try:
-    from analyze_plddt import extract_plddt, analyze_plddt_scores
-    from analyze_pae import analyze_pae_matrix
-except ImportError:
-    script_dir = pathlib.Path(__file__).resolve().parent
-    sys.path.insert(0, str(script_dir))
-    from analyze_plddt import extract_plddt, analyze_plddt_scores
-    from analyze_pae import analyze_pae_matrix
+if __package__:
+    from .analyze_plddt import (
+        CLASSIFICATION_DISORDERED,
+        CLASSIFICATION_WELL_FOLDED,
+        analyze_plddt_scores,
+        extract_plddt,
+        iter_cif_loop_rows,
+        load_metadata_entry,
+    )
+    from .analyze_pae import (
+        PAE_UNAVAILABLE_STATUS,
+        analyze_pae_matrix,
+        make_unavailable_pae_result,
+    )
+else:
+    script_dir = str(pathlib.Path(__file__).resolve().parent)
+    if script_dir not in sys.path:
+        sys.path.insert(0, script_dir)
+    from analyze_plddt import (
+        CLASSIFICATION_DISORDERED,
+        CLASSIFICATION_WELL_FOLDED,
+        analyze_plddt_scores,
+        extract_plddt,
+        iter_cif_loop_rows,
+        load_metadata_entry,
+    )
+    from analyze_pae import (
+        PAE_UNAVAILABLE_STATUS,
+        analyze_pae_matrix,
+        make_unavailable_pae_result,
+    )
 
 MAX_PAE_DISPLAY_DIM = 400
+_KABSCH_SANDER_FACTOR = 27.888
+_HBOND_ENERGY_CUTOFF = -0.5
+_CA_DISTANCE_CUTOFF = 9.0
+_CA_DISTANCE_CUTOFF_SQ = _CA_DISTANCE_CUTOFF * _CA_DISTANCE_CUTOFF
+_TEMPLATE_TOKENS = (
+    "__DEFAULT_THEME__",
+    "__PROTEIN_NAME__",
+    "__GENE__",
+    "__ORGANISM__",
+    "__ENTRY_ID__",
+    "__SEQ_LEN__",
+    "__GLOBAL_PLDDT__",
+    "__PLDDT_BADGE_CLASS__",
+    "__ARCHITECTURE_STATUS__",
+    "__PCT_VHIGH__",
+    "__PCT_CONF__",
+    "__PCT_LOW__",
+    "__PCT_VLOW__",
+    "__DOMAIN_COUNT__",
+    "__WARNINGS_HTML__",
+    "__DOWNSTREAM_REC__",
+    "__PROVENANCE_TEXT__",
+    "__PDB_DATA__",
+    "__DATA_JSON__",
+)
+_TEMPLATE_TOKEN_RE = re.compile("|".join(re.escape(k) for k in _TEMPLATE_TOKENS))
 
 
 def _configure_stdio() -> None:
@@ -45,53 +95,70 @@ def _configure_stdio() -> None:
                 pass
 
 
+def _detect_macos_theme() -> str:
+    proc = subprocess.run(
+        ["defaults", "read", "-g", "AppleInterfaceStyle"],
+        capture_output=True,
+        text=True,
+        timeout=1,
+    )
+    return "dark" if proc.returncode == 0 and "dark" in proc.stdout.lower() else "light"
+
+
+def _detect_windows_theme() -> str:
+    import winreg  # type: ignore[import-not-found]
+
+    with winreg.OpenKey(
+        winreg.HKEY_CURRENT_USER,
+        r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
+    ) as key:
+        value, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
+        return "dark" if value == 0 else "light"
+
+
+def _detect_linux_theme() -> str:
+    if "dark" in os.environ.get("GTK_THEME", "").lower():
+        return "dark"
+    try:
+        proc = subprocess.run(
+            ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
+            capture_output=True,
+            text=True,
+            timeout=1,
+        )
+        if proc.returncode == 0 and "dark" in proc.stdout.lower():
+            return "dark"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    kdeglobals = pathlib.Path.home() / ".config" / "kdeglobals"
+    if kdeglobals.is_file():
+        cfg = configparser.ConfigParser(interpolation=None, strict=False)
+        cfg.read(kdeglobals, encoding="utf-8")
+        if "dark" in cfg.get("General", "ColorScheme", fallback="").lower():
+            return "dark"
+    return "light"
+
+
 def detect_system_theme() -> str:
     """Detect host OS light/dark preference as fallback for restricted webviews."""
-    system = platform.system()
+    detectors = {
+        "Darwin": _detect_macos_theme,
+        "Windows": _detect_windows_theme,
+        "Linux": _detect_linux_theme,
+    }
+    detector = detectors.get(platform.system())
+    if detector is None:
+        return "light"
     try:
-        if system == "Darwin":
-            proc = subprocess.run(
-                ["defaults", "read", "-g", "AppleInterfaceStyle"],
-                capture_output=True,
-                text=True,
-                timeout=1,
-            )
-            return "dark" if proc.returncode == 0 and "dark" in proc.stdout.lower() else "light"
-        if system == "Windows":
-            import winreg  # type: ignore[import-not-found]
-
-            with winreg.OpenKey(
-                winreg.HKEY_CURRENT_USER,
-                r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize",
-            ) as key:
-                value, _ = winreg.QueryValueEx(key, "AppsUseLightTheme")
-                return "dark" if value == 0 else "light"
-        if system == "Linux":
-            gtk_theme = os.environ.get("GTK_THEME", "")
-            if "dark" in gtk_theme.lower():
-                return "dark"
-            proc = subprocess.run(
-                ["gsettings", "get", "org.gnome.desktop.interface", "color-scheme"],
-                capture_output=True,
-                text=True,
-                timeout=1,
-            )
-            if proc.returncode == 0 and "dark" in proc.stdout.lower():
-                return "dark"
-            kdeglobals = pathlib.Path.home() / ".config" / "kdeglobals"
-            if kdeglobals.is_file():
-                content = kdeglobals.read_text(encoding="utf-8", errors="ignore").lower()
-                if "colorscheme=" in content and "dark" in content:
-                    return "dark"
+        return detector()
     except Exception:
-        pass
-    return "light"
+        return "light"
 
 
 def _escape_json_for_script(value: Any) -> str:
     """Serialize JSON safely for embedding inside an HTML <script> tag."""
     return (
-        json.dumps(value)
+        json.dumps(value, separators=(",", ":"), allow_nan=False)
         .replace("<", "\\u003c")
         .replace(">", "\\u003e")
         .replace("&", "\\u0026")
@@ -111,8 +178,8 @@ def _downsample_pae_matrix(matrix: List[List[float]], max_dim: int = MAX_PAE_DIS
 
 def build_downstream_recommendation(plddt_res: Dict[str, Any], pae_res: Dict[str, Any]) -> str:
     """Synthesize consistent downstream modeling guidance from pLDDT and PAE results."""
-    pae_unavailable = pae_res.get("overall_pae_status") == "PAE Data Unavailable"
-    if plddt_res["classification"] == "Highly Intrinsically Disordered" or (
+    pae_unavailable = pae_res.get("overall_pae_status") == PAE_UNAVAILABLE_STATUS
+    if plddt_res["classification"] == CLASSIFICATION_DISORDERED or (
         pae_res["domain_count"] == 0 and not pae_unavailable
     ):
         return (
@@ -131,7 +198,7 @@ def build_downstream_recommendation(plddt_res: Dict[str, Any], pae_res: Dict[str
             "Perform Foldseek searches and binding site docking on individual domains independently, as their "
             "relative orientation is dynamic."
         )
-    if plddt_res["classification"] != "Well-Folded / Highly Structured":
+    if plddt_res["classification"] != CLASSIFICATION_WELL_FOLDED:
         return (
             "Mixed architecture containing structured core(s) alongside flexible or disordered regions. "
             "Restrict Foldseek searches and ligand docking to confirmed rigid domain spans."
@@ -142,49 +209,240 @@ def build_downstream_recommendation(plddt_res: Dict[str, Any], pae_res: Dict[str
     )
 
 
+def _fill_ss_span(ss: List[str], beg: int, end: int, residue_start: int, code: str) -> None:
+    lo = max(0, beg - residue_start)
+    hi = min(len(ss), end - residue_start + 1)
+    if lo < hi:
+        ss[lo:hi] = [code] * (hi - lo)
+
+
+def _cif_conf_code(conf_type: str) -> str:
+    upper = conf_type.upper()
+    if "HELX" in upper:
+        return "h"
+    if "STRN" in upper:
+        return "s"
+    return "c"
+
+
+def _parse_cif_secondary_structure_lines(
+    lines: Iterable[str],
+    seq_len: int,
+    residue_start: int = 1,
+) -> Optional[str]:
+    if seq_len <= 0:
+        return None
+    ss = ["c"] * seq_len
+    found_any = False
+    cached_cols: Optional[Dict[str, int]] = None
+    t_idx: Optional[int] = None
+    b_idx: Optional[int] = None
+    e_idx: Optional[int] = None
+
+    for col_indices, parts in iter_cif_loop_rows(lines, "_struct_conf."):
+        if col_indices is not cached_cols:
+            cached_cols = col_indices
+            t_idx = col_indices.get("_struct_conf.conf_type_id")
+            b_idx = col_indices.get("_struct_conf.beg_label_seq_id")
+            e_idx = col_indices.get("_struct_conf.end_label_seq_id")
+        if t_idx is None or b_idx is None or e_idx is None:
+            continue
+        try:
+            beg = int(parts[b_idx])
+            end = int(parts[e_idx])
+        except ValueError:
+            continue
+        code = _cif_conf_code(parts[t_idx])
+        if code != "c":
+            found_any = True
+            _fill_ss_span(ss, beg, end, residue_start, code)
+    return "".join(ss) if found_any else None
+
+
 def _parse_cif_secondary_structure(cif_text: str, seq_len: int, residue_start: int = 1) -> Optional[str]:
     """Extract per-residue secondary structure ('h', 's', 'c') from mmCIF _struct_conf."""
     if not cif_text or seq_len <= 0 or "_struct_conf." not in cif_text:
         return None
-    ss = ["c"] * seq_len
-    headers: List[str] = []
-    in_loop = False
-    found_any = False
+    return _parse_cif_secondary_structure_lines(cif_text.splitlines(), seq_len, residue_start)
 
-    for raw in cif_text.splitlines():
-        s = raw.strip()
-        if s == "loop_":
-            headers = []
-            in_loop = False
-        elif s.startswith("_struct_conf."):
-            headers.append(s)
-            in_loop = True
-        elif in_loop:
-            if not s or s.startswith("#") or s.startswith("_") or s == "loop_":
-                if found_any:
-                    break
-                in_loop = False
-                continue
-            parts = s.split()
-            if len(parts) < len(headers):
-                continue
-            try:
-                t_idx = headers.index("_struct_conf.conf_type_id")
-                b_idx = headers.index("_struct_conf.beg_label_seq_id")
-                e_idx = headers.index("_struct_conf.end_label_seq_id")
-                beg = int(parts[b_idx])
-                end = int(parts[e_idx])
-            except (ValueError, IndexError):
-                continue
-            ctype = parts[t_idx].upper()
-            code = "h" if "HELX" in ctype else ("s" if "STRN" in ctype else "c")
-            if code != "c":
-                found_any = True
-                for res_no in range(beg, end + 1):
-                    idx = res_no - residue_start
-                    if 0 <= idx < seq_len:
-                        ss[idx] = code
-    return "".join(ss) if found_any else None
+
+def _parse_pdb_helix_sheet_records(pdb_text: str, seq_len: int, residue_start: int) -> Optional[str]:
+    if "HELIX " not in pdb_text and "SHEET " not in pdb_text:
+        return None
+    ss = ["c"] * seq_len
+    has_records = False
+    for line in pdb_text.splitlines():
+        if len(line) < 37:
+            continue
+        if line.startswith("HELIX "):
+            start_col, code = 21, "h"
+        elif line.startswith("SHEET "):
+            start_col, code = 22, "s"
+        else:
+            continue
+        try:
+            beg = int(line[start_col : start_col + 4])
+            end = int(line[33:37])
+        except ValueError:
+            continue
+        has_records = True
+        _fill_ss_span(ss, beg, end, residue_start, code)
+    return "".join(ss) if has_records else None
+
+
+def _extract_backbone_atoms(
+    pdb_text: str,
+) -> Tuple[
+    List[int],
+    List[str],
+    List[Optional[Tuple[float, float, float]]],
+    List[Optional[Tuple[float, float, float]]],
+    List[Optional[Tuple[float, float, float]]],
+    List[Optional[Tuple[float, float, float]]],
+]:
+    order: List[int] = []
+    resnames: List[str] = []
+    n_coords: List[Optional[Tuple[float, float, float]]] = []
+    ca_coords: List[Optional[Tuple[float, float, float]]] = []
+    c_coords: List[Optional[Tuple[float, float, float]]] = []
+    o_coords: List[Optional[Tuple[float, float, float]]] = []
+    res_to_idx: Dict[int, int] = {}
+    atom_slots = {"N": n_coords, "CA": ca_coords, "C": c_coords, "O": o_coords}
+
+    for line in pdb_text.splitlines():
+        if not line.startswith("ATOM  ") or len(line) < 54:
+            continue
+        if line[16] not in (" ", "A"):
+            continue
+        target_list = atom_slots.get(line[12:16].strip())
+        if target_list is None:
+            continue
+        try:
+            resi = int(line[22:26])
+            coord = (float(line[30:38]), float(line[38:46]), float(line[46:54]))
+        except ValueError:
+            continue
+        idx = res_to_idx.get(resi)
+        if idx is None:
+            idx = len(order)
+            res_to_idx[resi] = idx
+            order.append(resi)
+            resnames.append(line[17:20].strip())
+            n_coords.append(None)
+            ca_coords.append(None)
+            c_coords.append(None)
+            o_coords.append(None)
+        target_list[idx] = coord
+    return order, resnames, n_coords, ca_coords, c_coords, o_coords
+
+
+def _detect_backbone_hbonds(
+    resnames: List[str],
+    n_coords: List[Optional[Tuple[float, float, float]]],
+    ca_coords: List[Optional[Tuple[float, float, float]]],
+    c_coords: List[Optional[Tuple[float, float, float]]],
+    o_coords: List[Optional[Tuple[float, float, float]]],
+) -> set:
+    n = len(resnames)
+    amide_h: List[Optional[Tuple[float, float, float]]] = [None] * n
+    for i in range(1, n):
+        c_prev, o_prev, n_cur = c_coords[i - 1], o_coords[i - 1], n_coords[i]
+        if resnames[i] == "PRO" or c_prev is None or o_prev is None or n_cur is None:
+            continue
+        vx, vy, vz = c_prev[0] - o_prev[0], c_prev[1] - o_prev[1], c_prev[2] - o_prev[2]
+        vl = math.hypot(vx, vy, vz)
+        if vl > 1e-6:
+            amide_h[i] = (n_cur[0] + vx / vl, n_cur[1] + vy / vl, n_cur[2] + vz / vl)
+
+    # Spatial hash grid of acceptor-capable residues with cell width = CA cutoff (9.0 A)
+    inv_cell = 1.0 / _CA_DISTANCE_CUTOFF
+    grid: Dict[Tuple[int, int, int], List[int]] = {}
+    for j in range(n):
+        ca_j = ca_coords[j]
+        if amide_h[j] is None or ca_j is None:
+            continue
+        cell = (
+            math.floor(ca_j[0] * inv_cell),
+            math.floor(ca_j[1] * inv_cell),
+            math.floor(ca_j[2] * inv_cell),
+        )
+        grid.setdefault(cell, []).append(j)
+
+    hbonds = set()
+    dist = math.dist
+    for i in range(n):
+        ca_i, c_i, o_i = ca_coords[i], c_coords[i], o_coords[i]
+        if ca_i is None or c_i is None or o_i is None:
+            continue
+        cx = math.floor(ca_i[0] * inv_cell)
+        cy = math.floor(ca_i[1] * inv_cell)
+        cz = math.floor(ca_i[2] * inv_cell)
+        ca_ix, ca_iy, ca_iz = ca_i
+
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                for dz in (-1, 0, 1):
+                    bucket = grid.get((cx + dx, cy + dy, cz + dz))
+                    if not bucket:
+                        continue
+                    for j in bucket:
+                        if abs(i - j) < 3:
+                            continue
+                        ca_j = ca_coords[j]
+                        ddx = ca_ix - ca_j[0]
+                        ddy = ca_iy - ca_j[1]
+                        ddz = ca_iz - ca_j[2]
+                        if ddx * ddx + ddy * ddy + ddz * ddz > _CA_DISTANCE_CUTOFF_SQ:
+                            continue
+                        n_j = n_coords[j]
+                        h_j = amide_h[j]
+                        r_on = dist(o_i, n_j)
+                        r_ch = dist(c_i, h_j)
+                        r_oh = dist(o_i, h_j)
+                        r_cn = dist(c_i, n_j)
+                        if min(r_on, r_ch, r_oh, r_cn) < 0.5:
+                            continue
+                        if _KABSCH_SANDER_FACTOR * (1.0 / r_on + 1.0 / r_ch - 1.0 / r_oh - 1.0 / r_cn) < _HBOND_ENERGY_CUTOFF:
+                            hbonds.add((i, j))
+    return hbonds
+
+
+def _assign_dssp_secondary_structure(n: int, hbonds: set) -> List[str]:
+    local_ss = ["c"] * n
+    limit = n - 1
+    for a, b in hbonds:
+        # Antiparallel bridge 1: (i, j) & (j, i)
+        if 1 <= a < limit and a + 3 <= b < limit and (b, a) in hbonds:
+            local_ss[a] = "s"
+            local_ss[b] = "s"
+        # Antiparallel bridge 2: (i - 1, j + 1) & (j - 1, i + 1)
+        i2, j2 = a + 1, b - 1
+        if 1 <= i2 < limit and i2 + 3 <= j2 < limit and (j2 - 1, i2 + 1) in hbonds:
+            local_ss[i2] = "s"
+            local_ss[j2] = "s"
+        # Parallel bridge 1: (i - 1, j) & (j, i + 1)
+        i3, j3 = a + 1, b
+        if 1 <= i3 < limit and i3 + 3 <= j3 < limit and (j3, i3 + 1) in hbonds:
+            local_ss[i3] = "s"
+            local_ss[j3] = "s"
+        # Parallel bridge 2: (j - 1, i) & (i, j + 1)
+        i4, j4 = b, a + 1
+        if 1 <= i4 < limit and i4 + 3 <= j4 < limit and (i4, j4 + 1) in hbonds:
+            local_ss[i4] = "s"
+            local_ss[j4] = "s"
+
+    for i in range(1, limit):
+        if local_ss[i] == "c" and local_ss[i - 1] == "s" and local_ss[i + 1] == "s":
+            local_ss[i] = "s"
+    for i in range(n - 5):
+        if (i, i + 4) in hbonds and (i + 1, i + 5) in hbonds:
+            local_ss[i + 1 : i + 5] = ["h"] * 4
+    for i in range(n - 4):
+        if (i, i + 3) in hbonds and (i + 1, i + 4) in hbonds:
+            for k in range(i + 1, i + 4):
+                if local_ss[k] == "c":
+                    local_ss[k] = "h"
+    return local_ss
 
 
 def _compute_pdb_secondary_structure(pdb_text: str, seq_len: int, residue_start: int = 1) -> str:
@@ -192,122 +450,20 @@ def _compute_pdb_secondary_structure(pdb_text: str, seq_len: int, residue_start:
     if not pdb_text or seq_len <= 0:
         return "c" * max(0, seq_len)
 
-    ss = ["c"] * seq_len
-    has_records = False
-    for line in pdb_text.splitlines():
-        if line.startswith("HELIX ") and len(line) >= 37:
-            try:
-                beg = int(line[21:25])
-                end = int(line[33:37])
-                has_records = True
-                for res_no in range(beg, end + 1):
-                    idx = res_no - residue_start
-                    if 0 <= idx < seq_len:
-                        ss[idx] = "h"
-            except ValueError:
-                pass
-        elif line.startswith("SHEET ") and len(line) >= 37:
-            try:
-                beg = int(line[22:26])
-                end = int(line[33:37])
-                has_records = True
-                for res_no in range(beg, end + 1):
-                    idx = res_no - residue_start
-                    if 0 <= idx < seq_len:
-                        ss[idx] = "s"
-            except ValueError:
-                pass
-    if has_records:
-        return "".join(ss)
+    record_ss = _parse_pdb_helix_sheet_records(pdb_text, seq_len, residue_start)
+    if record_ss is not None:
+        return record_ss
 
     # Kabsch-Sander backbone H-bond DSSP fallback (AlphaFold PDBs omit HELIX/SHEET)
-    res_atoms: Dict[int, Dict[str, Any]] = {}
-    order: List[int] = []
-    for line in pdb_text.splitlines():
-        if not line.startswith("ATOM  ") or len(line) < 54:
-            continue
-        if line[16:17] not in (" ", "A"):
-            continue
-        aname = line[12:16].strip()
-        if aname not in ("N", "CA", "C", "O"):
-            continue
-        try:
-            resi = int(line[22:26])
-            coord = (float(line[30:38]), float(line[38:46]), float(line[46:54]))
-        except ValueError:
-            continue
-        if resi not in res_atoms:
-            res_atoms[resi] = {"resn": line[17:20].strip()}
-            order.append(resi)
-        res_atoms[resi][aname] = coord
-
+    order, resnames, n_coords, ca_coords, c_coords, o_coords = _extract_backbone_atoms(pdb_text)
     n = len(order)
     if n < 5:
-        return "".join(ss)
+        return "c" * seq_len
 
-    amide_h: List[Optional[Tuple[float, float, float]]] = [None] * n
-    for i in range(1, n):
-        r_prev = res_atoms[order[i - 1]]
-        r_cur = res_atoms[order[i]]
-        if r_cur["resn"] == "PRO" or "C" not in r_prev or "O" not in r_prev or "N" not in r_cur:
-            continue
-        cx, cy, cz = r_prev["C"]
-        ox, oy, oz = r_prev["O"]
-        nx, ny, nz = r_cur["N"]
-        vx, vy, vz = cx - ox, cy - oy, cz - oz
-        vl = math.sqrt(vx * vx + vy * vy + vz * vz)
-        if vl > 1e-6:
-            amide_h[i] = (nx + vx / vl, ny + vy / vl, nz + vz / vl)
+    hbonds = _detect_backbone_hbonds(resnames, n_coords, ca_coords, c_coords, o_coords)
+    local_ss = _assign_dssp_secondary_structure(n, hbonds)
 
-    def _dist(a: Tuple[float, float, float], b: Tuple[float, float, float]) -> float:
-        return math.sqrt((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2 + (a[2] - b[2]) ** 2)
-
-    hbonds = set()
-    for i in range(n):
-        ri = res_atoms[order[i]]
-        if "C" not in ri or "O" not in ri or "CA" not in ri:
-            continue
-        ca_i, c_i, o_i = ri["CA"], ri["C"], ri["O"]
-        for j in range(n):
-            if abs(i - j) < 3 or amide_h[j] is None:
-                continue
-            rj = res_atoms[order[j]]
-            if "N" not in rj or "CA" not in rj:
-                continue
-            if _dist(ca_i, rj["CA"]) > 9.0:
-                continue
-            hj = amide_h[j]
-            assert hj is not None
-            r_on = _dist(o_i, rj["N"])
-            r_ch = _dist(c_i, hj)
-            r_oh = _dist(o_i, hj)
-            r_cn = _dist(c_i, rj["N"])
-            if min(r_on, r_ch, r_oh, r_cn) < 0.5:
-                continue
-            if 27.888 * (1.0 / r_on + 1.0 / r_ch - 1.0 / r_oh - 1.0 / r_cn) < -0.5:
-                hbonds.add((i, j))
-
-    local_ss = ["c"] * n
-    for i in range(1, n - 1):
-        for j in range(i + 3, n - 1):
-            anti = ((i, j) in hbonds and (j, i) in hbonds) or ((i - 1, j + 1) in hbonds and (j - 1, i + 1) in hbonds)
-            para = ((i - 1, j) in hbonds and (j, i + 1) in hbonds) or ((j - 1, i) in hbonds and (i, j + 1) in hbonds)
-            if anti or para:
-                local_ss[i] = "s"
-                local_ss[j] = "s"
-    for i in range(1, n - 1):
-        if local_ss[i] == "c" and local_ss[i - 1] == "s" and local_ss[i + 1] == "s":
-            local_ss[i] = "s"
-    for i in range(n - 5):
-        if (i, i + 4) in hbonds and (i + 1, i + 5) in hbonds:
-            for k in range(i + 1, i + 5):
-                local_ss[k] = "h"
-    for i in range(n - 4):
-        if (i, i + 3) in hbonds and (i + 1, i + 4) in hbonds:
-            for k in range(i + 1, i + 4):
-                if local_ss[k] == "c":
-                    local_ss[k] = "h"
-
+    ss = ["c"] * seq_len
     for i, res_no in enumerate(order):
         idx = res_no - residue_start
         if 0 <= idx < seq_len:
@@ -355,7 +511,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       --viz-rose: #E11D48;
 
       --tint-teal: rgba(13, 148, 136, 0.10);
-      --tint-indigo: rgba(79, 70, 229, 0.10);
       --tint-amber: rgba(217, 119, 6, 0.12);
       --tint-rose: rgba(225, 29, 72, 0.11);
       --tint-emerald: rgba(5, 150, 105, 0.10);
@@ -376,7 +531,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       --text-secondary: #9A9895;
 
       --tint-teal: rgba(13, 148, 136, 0.16);
-      --tint-indigo: rgba(79, 70, 229, 0.18);
       --tint-amber: rgba(217, 119, 6, 0.18);
       --tint-rose: rgba(225, 29, 72, 0.18);
       --tint-emerald: rgba(5, 150, 105, 0.16);
@@ -685,8 +839,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       letter-spacing: 0.04em;
     }
 
-    select,
-    .toolbar-btn {
+    select {
       background-color: var(--bg-surface);
       color: var(--text-primary);
       border: 1px solid var(--border-color);
@@ -699,15 +852,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       outline: none;
     }
 
-    select:hover,
-    .toolbar-btn:hover {
+    select:hover {
       background-color: var(--bg-subtle);
-    }
-
-    .toolbar-btn[aria-pressed="true"] {
-      border-color: var(--viz-teal);
-      color: var(--viz-teal);
-      background-color: var(--tint-teal);
     }
 
     .toggle-control {
@@ -1306,10 +1452,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     function getThemeTokens() {
       const dark = getActiveTheme() === 'dark';
       return {
-        bg: dark ? '#0D0E11' : '#FAFAF9',
         surface: dark ? '#16171D' : '#FFFFFF',
         surfaceRgb: dark ? [22, 23, 29] : [255, 255, 255],
-        subtle: dark ? '#1E2028' : '#F5F5F4',
         border: dark ? '#292A30' : '#E7E5E4',
         textPrimary: dark ? '#ECE8E2' : '#1C1917',
         textSecondary: dark ? '#9A9895' : '#787774'
@@ -1567,9 +1711,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     function highlightSingleResidue(resNo) {
       highlightedResidue = resNo;
       updateViewerStyle();
-      if (glViewer && resNo != null) {
-        glViewer.render();
-      }
       drawPlddtChart();
       drawHeatmap();
     }
@@ -1586,6 +1727,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const headers = [];
         let inAtomLoop = false;
         let seenAtomRow = false;
+        let iGrp = -1, iAtom = -1, iX = -1, iY = -1, iZ = -1, iB = -1, iSeq = -1, iComp = -1;
         for (let i = 0; i < lines.length; i++) {
           const line = lines[i].trim();
           if (line === 'loop_') {
@@ -1600,23 +1742,33 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             continue;
           }
           if (inAtomLoop) {
-            if (!line || line.startsWith('#') || line.startsWith('_') || line === 'loop_') {
+            if (!line || line.startsWith('#') || line.startsWith('_')) {
               if (seenAtomRow) break;
               continue;
             }
             const parts = line.split(/\\s+/);
             if (parts.length < headers.length) continue;
-            seenAtomRow = true;
-            const grp = parts[headers.indexOf('_atom_site.group_PDB')];
+            if (!seenAtomRow) {
+              seenAtomRow = true;
+              iGrp = headers.indexOf('_atom_site.group_PDB');
+              iAtom = headers.indexOf('_atom_site.label_atom_id');
+              iX = headers.indexOf('_atom_site.Cartn_x');
+              iY = headers.indexOf('_atom_site.Cartn_y');
+              iZ = headers.indexOf('_atom_site.Cartn_z');
+              iB = headers.indexOf('_atom_site.B_iso_or_equiv');
+              iSeq = headers.indexOf('_atom_site.label_seq_id');
+              iComp = headers.indexOf('_atom_site.label_comp_id');
+            }
+            const grp = parts[iGrp];
             if (grp !== 'ATOM') continue;
-            const atomId = parts[headers.indexOf('_atom_site.label_atom_id')];
+            const atomId = parts[iAtom];
             if (!atomId || atomId.charAt(0) === 'H') continue;
-            const x = parseFloat(parts[headers.indexOf('_atom_site.Cartn_x')]);
-            const y = parseFloat(parts[headers.indexOf('_atom_site.Cartn_y')]);
-            const z = parseFloat(parts[headers.indexOf('_atom_site.Cartn_z')]);
-            const b = parseFloat(parts[headers.indexOf('_atom_site.B_iso_or_equiv')]);
-            const resi = parseInt(parts[headers.indexOf('_atom_site.label_seq_id')], 10);
-            const resn = parts[headers.indexOf('_atom_site.label_comp_id')] || 'ALA';
+            const x = parseFloat(parts[iX]);
+            const y = parseFloat(parts[iY]);
+            const z = parseFloat(parts[iZ]);
+            const b = parseFloat(parts[iB]);
+            const resi = parseInt(parts[iSeq], 10);
+            const resn = parts[iComp] || 'ALA';
             if (Number.isNaN(x) || Number.isNaN(y) || Number.isNaN(z) || Number.isNaN(resi)) continue;
             if (!resMap[resi]) {
               resMap[resi] = { resi: resi, resn: resn, b: Number.isNaN(b) ? 70 : b, ca: null, sc: null, scDist: -1 };
@@ -1758,9 +1910,30 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const hud = document.getElementById('viewer-hud');
       if (hud) hud.textContent = '3D Shaded Canvas • Drag to rotate • Scroll to zoom';
 
+      // Precompute static 3D Catmull-Rom ribbon knots once so spin/drag only projects them
+      const subSteps = 3;
+      const spline3d = [];
+      for (let i = 0; i < centered.length - 1; i++) {
+        const p0 = centered[Math.max(0, i - 1)];
+        const p1 = centered[i];
+        const p2 = centered[i + 1];
+        const p3 = centered[Math.min(centered.length - 1, i + 2)];
+        const isStrandEnd = p1.ss === 's' && p2.ss !== 's';
+        for (let s = 0; s < subSteps; s++) {
+          const t = s / subSteps;
+          const c3 = catmullRom3(p0, p1, p2, p3, t);
+          spline3d.push({
+            x: c3.x, y: c3.y, z: c3.z,
+            resIdx: i, ss: p1.ss,
+            arrowTaper: isStrandEnd ? (1 - t) : null
+          });
+        }
+      }
+
       softwareProjState = {
         canvas: canvas,
         points: centered,
+        spline3d: spline3d,
         maxR: maxR,
         rotX: 0.32,
         rotY: 0.48,
@@ -1783,19 +1956,18 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         canvas.style.cursor = 'grab';
       });
       window.addEventListener('mousemove', function(e) {
-        if (!softwareProjState) return;
-        if (softwareProjState.dragging) {
-          softwareProjState.rotY += (e.clientX - softwareProjState.lastX) * 0.011;
-          softwareProjState.rotX += (e.clientY - softwareProjState.lastY) * 0.011;
-          softwareProjState.lastX = e.clientX;
-          softwareProjState.lastY = e.clientY;
-          renderSoftwareProjection();
-          return;
-        }
+        if (!softwareProjState || !softwareProjState.dragging) return;
+        softwareProjState.rotY += (e.clientX - softwareProjState.lastX) * 0.011;
+        softwareProjState.rotX += (e.clientY - softwareProjState.lastY) * 0.011;
+        softwareProjState.lastX = e.clientX;
+        softwareProjState.lastY = e.clientY;
+        renderSoftwareProjection();
+      });
+      canvas.addEventListener('mousemove', function(e) {
+        if (!softwareProjState || softwareProjState.dragging) return;
         const rect = canvas.getBoundingClientRect();
         const mx = e.clientX - rect.left;
         const my = e.clientY - rect.top;
-        if (mx < 0 || my < 0 || mx > rect.width || my > rect.height) return;
         let best = null, bestScore = 1e9;
         for (let i = 0; i < softwareProjState.lastProjected.length; i++) {
           const pt = softwareProjState.lastProjected[i];
@@ -1866,8 +2038,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const rect = st.canvas.getBoundingClientRect();
       const cssW = Math.max(300, Math.round(rect.width || 480));
       const cssH = Math.max(300, Math.round(rect.height || 450));
-      st.canvas.width = Math.round(cssW * dpr);
-      st.canvas.height = Math.round(cssH * dpr);
+      const targetW = Math.round(cssW * dpr);
+      const targetH = Math.round(cssH * dpr);
+      if (st.canvas.width !== targetW || st.canvas.height !== targetH) {
+        st.canvas.width = targetW;
+        st.canvas.height = targetH;
+      }
       const ctx = st.canvas.getContext('2d');
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
@@ -1903,44 +2079,37 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         };
       }
 
-      function colorForPoint(p, idx, total) {
+      const spectrumStops = colorScheme === 'spectrum'
+        ? [PALETTE.indigo, PALETTE.teal, PALETTE.emerald, PALETTE.amber, PALETTE.rose].map(hexToRgbArr)
+        : null;
+
+      function rgbForPoint(p, idx, total, domainIdx) {
         if (colorScheme === 'domain') {
-          const di = getDomainIndexForResidue(p.resi);
-          return di >= 0 ? DOMAIN_COLORS[di % DOMAIN_COLORS.length] : tokens.textSecondary;
+          return hexToRgbArr(domainIdx >= 0 ? DOMAIN_COLORS[domainIdx % DOMAIN_COLORS.length] : tokens.textSecondary);
         }
-        if (colorScheme === 'ss') return colorForSecondaryStructure(p.ss);
-        if (colorScheme === 'chemistry') return colorForChemistry(p.resn);
-        if (colorScheme === 'spectrum') {
+        if (colorScheme === 'ss') return hexToRgbArr(colorForSecondaryStructure(p.ss));
+        if (colorScheme === 'chemistry') return hexToRgbArr(colorForChemistry(p.resn));
+        if (spectrumStops) {
           const t = total > 1 ? idx / (total - 1) : 0;
-          const stops = [
-            hexToRgbArr(PALETTE.indigo),
-            hexToRgbArr(PALETTE.teal),
-            hexToRgbArr(PALETTE.emerald),
-            hexToRgbArr(PALETTE.amber),
-            hexToRgbArr(PALETTE.rose)
-          ];
-          const pos = t * (stops.length - 1);
+          const pos = t * (spectrumStops.length - 1);
           const lo = Math.floor(pos);
-          const hi = Math.min(stops.length - 1, lo + 1);
-          const c = lerpRgb(stops[lo], stops[hi], pos - lo);
-          return '#' + c.map(function(v) { return v.toString(16).padStart(2, '0'); }).join('');
+          const hi = Math.min(spectrumStops.length - 1, lo + 1);
+          return lerpRgb(spectrumStops[lo], spectrumStops[hi], pos - lo);
         }
-        return colorForPlddt(p.b);
+        return hexToRgbArr(colorForPlddt(p.b));
       }
 
       const n = st.points.length;
       const projected = st.points.map(function(p, idx) {
         const pr = project3D(p.x, p.y, p.z);
         const di = getDomainIndexForResidue(p.resi);
-        const hex = colorForPoint(p, idx, n);
-        const rgb = hexToRgbArr(hex);
+        const rgb = rgbForPoint(p, idx, n, di);
         const dimmed = (dimIdr && p.b < 50) || (selectedDomainIdx >= 0 && di !== selectedDomainIdx);
         const scProj = p.sc ? project3D(p.sc.x, p.sc.y, p.sc.z) : null;
         return {
-          x: p.x, y: p.y, z3: p.z,
           sx: pr.sx, sy: pr.sy, z: pr.z, zNorm: pr.zNorm, persp: pr.persp,
           sc: scProj,
-          rgb: rgb, hex: hex, resi: p.resi, resn: p.resn, b: p.b, ss: p.ss,
+          rgb: rgb, resi: p.resi, resn: p.resn, b: p.b, ss: p.ss,
           dimmed: dimmed
         };
       });
@@ -1968,7 +2137,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       // Build unified back-to-front draw list of 3D primitives
       const drawList = [];
       const isCartoon = (styleType === 'cartoon' || styleType === 'cartoon_sidechains' || styleType === 'surface');
-      const wantSidechains = (styleType === 'cartoon_sidechains' || styleType === 'ball_stick' || styleType === 'stick');
+      const wantSidechains = styleType === 'cartoon_sidechains';
 
       if (styleType === 'sphere') {
         projected.forEach(function(pt) {
@@ -2047,26 +2216,17 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           }
         });
       } else if (isCartoon) {
-        // Catmull-Rom 3D spline ribbon for sculpted helices, beta-sheet arrows & smooth coils
-        const subSteps = 3;
+        // Project precomputed 3D Catmull-Rom spline knots for sculpted helices, beta-sheet arrows & coils
         const spline = [];
-        for (let i = 0; i < n - 1; i++) {
-          const p0 = st.points[Math.max(0, i - 1)];
-          const p1 = st.points[i];
-          const p2 = st.points[i + 1];
-          const p3 = st.points[Math.min(n - 1, i + 2)];
-          const meta = projected[i];
-          const isStrandEnd = p1.ss === 's' && p2.ss !== 's';
-          for (let s = 0; s < subSteps; s++) {
-            const t = s / subSteps;
-            const c3 = catmullRom3(p0, p1, p2, p3, t);
-            const pr = project3D(c3.x, c3.y, c3.z);
-            spline.push({
-              sx: pr.sx, sy: pr.sy, z: pr.z, zNorm: pr.zNorm, persp: pr.persp,
-              ss: p1.ss, rgb: meta.rgb, dimmed: meta.dimmed,
-              arrowTaper: isStrandEnd ? (1 - t) : null
-            });
-          }
+        for (let i = 0; i < st.spline3d.length; i++) {
+          const kn = st.spline3d[i];
+          const meta = projected[kn.resIdx];
+          const pr = project3D(kn.x, kn.y, kn.z);
+          spline.push({
+            sx: pr.sx, sy: pr.sy, z: pr.z, zNorm: pr.zNorm, persp: pr.persp,
+            ss: kn.ss, rgb: meta.rgb, dimmed: meta.dimmed,
+            arrowTaper: kn.arrowTaper
+          });
         }
         if (n > 0) {
           const last = projected[n - 1];
@@ -2346,8 +2506,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       }
       if (!glViewer) return;
 
-      applySecondaryStructureToModel();
-
       const colorScheme = document.getElementById('color-select').value;
       const styleType = document.getElementById('style-select').value;
       const showCoreSidechains = document.getElementById('detail-sidechains-chk').checked;
@@ -2485,17 +2643,6 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       ];
     }
 
-    function paeColorRgb(val, surfaceRgb) {
-      const teal = [13, 148, 136];   // #0D9488 (0 A - high certainty)
-      const indigo = [79, 70, 229];  // #4F46E5 (10.5 A)
-      const rose = [225, 29, 72];    // #E11D48 (21 A)
-      const clamped = Math.min(31.75, Math.max(0.0, val));
-      const norm = clamped / 31.75;
-      if (norm <= 0.333) return lerpRgb(teal, indigo, norm / 0.333);
-      if (norm <= 0.666) return lerpRgb(indigo, rose, (norm - 0.333) / 0.333);
-      return lerpRgb(rose, surfaceRgb, (norm - 0.666) / 0.334);
-    }
-
     function getPaePlotBox(cssSize) {
       const padL = 46, padT = 14, padR = 14, padB = 40;
       const plotSize = Math.max(120, cssSize - Math.max(padL + padR, padT + padB));
@@ -2585,18 +2732,41 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const imgData = octx.createImageData(plotPx, plotPx);
         const pixels = imgData.data;
 
+        const mjMap = new Int32Array(plotPx);
+        for (let px = 0; px < plotPx; px++) {
+          const resX = vStart - 1 + (px / plotPx) * span;
+          mjMap[px] = Math.min(n - 1, Math.max(0, Math.floor((resX / origLen) * n)));
+        }
+        const sR = tokens.surfaceRgb[0], sG = tokens.surfaceRgb[1], sB = tokens.surfaceRgb[2];
         for (let py = 0; py < plotPx; py++) {
           const resY = vStart - 1 + (py / plotPx) * span;
           const mi = Math.min(n - 1, Math.max(0, Math.floor((resY / origLen) * n)));
           const row = matrix[mi];
+          const rowOffset = py * plotPx * 4;
           for (let px = 0; px < plotPx; px++) {
-            const resX = vStart - 1 + (px / plotPx) * span;
-            const mj = Math.min(n - 1, Math.max(0, Math.floor((resX / origLen) * n)));
-            const rgb = paeColorRgb(row[mj], tokens.surfaceRgb);
-            const idx = (py * plotPx + px) * 4;
-            pixels[idx] = rgb[0];
-            pixels[idx + 1] = rgb[1];
-            pixels[idx + 2] = rgb[2];
+            const val = row[mjMap[px]];
+            const norm = (val < 0 ? 0 : (val > 31.75 ? 31.75 : val)) / 31.75;
+            let r, g, b;
+            if (norm <= 0.333) {
+              const t = norm / 0.333;
+              r = Math.round(13 + 66 * t);
+              g = Math.round(148 - 78 * t);
+              b = Math.round(136 + 93 * t);
+            } else if (norm <= 0.666) {
+              const t = (norm - 0.333) / 0.333;
+              r = Math.round(79 + 146 * t);
+              g = Math.round(70 - 41 * t);
+              b = Math.round(229 - 157 * t);
+            } else {
+              const t = (norm - 0.666) / 0.334;
+              r = Math.round(225 + (sR - 225) * t);
+              g = Math.round(29 + (sG - 29) * t);
+              b = Math.round(72 + (sB - 72) * t);
+            }
+            const idx = rowOffset + px * 4;
+            pixels[idx] = r;
+            pixels[idx + 1] = g;
+            pixels[idx + 2] = b;
             pixels[idx + 3] = 255;
           }
         }
@@ -2844,10 +3014,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           paeState.end = maxR;
           paeState.cachedKey = '';
         }
+        drawHeatmap();
       } else {
         highlightSingleResidue(c.resY);
       }
-      drawHeatmap();
     });
 
     paeCanvas.addEventListener('mouseleave', function() {
@@ -2864,8 +3034,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const rect = canvas.getBoundingClientRect();
       const w = Math.max(300, Math.round(rect.width || 480));
       const h = Math.max(180, Math.round(rect.height || 215));
-      canvas.width = Math.round(w * dpr);
-      canvas.height = Math.round(h * dpr);
+      const targetW = Math.round(w * dpr);
+      const targetH = Math.round(h * dpr);
+      if (canvas.width !== targetW || canvas.height !== targetH) {
+        canvas.width = targetW;
+        canvas.height = targetH;
+      }
       const ctx = canvas.getContext('2d');
       ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
@@ -2965,8 +3139,8 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       if (idrs.length > 0 && n > 1) {
         ctx.fillStyle = PALETTE.rose;
         idrs.forEach(function(seg) {
-          const x1 = getX(Math.max(0, seg.start - 1));
-          const x2 = getX(Math.min(n - 1, seg.end - 1));
+          const x1 = getX(Math.max(0, seg.start_res - 1));
+          const x2 = getX(Math.min(n - 1, seg.end_res - 1));
           ctx.fillRect(x1, padT + plotH - 3, Math.max(2, x2 - x1), 3);
         });
       }
@@ -2979,16 +3153,27 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         return;
       }
 
-      // Tier-colored per-residue pLDDT curve
+      // Tier-colored per-residue pLDDT curve (batched by consecutive color run)
       ctx.lineWidth = 2;
       ctx.lineCap = 'round';
+      ctx.lineJoin = 'round';
+      let runColor = colorForPlddt((scores[0] + scores[1]) * 0.5);
+      ctx.strokeStyle = runColor;
+      ctx.beginPath();
+      ctx.moveTo(getX(0), getY(scores[0]));
       for (let i = 1; i < n; i++) {
-        ctx.strokeStyle = colorForPlddt((scores[i - 1] + scores[i]) * 0.5);
-        ctx.beginPath();
-        ctx.moveTo(getX(i - 1), getY(scores[i - 1]));
-        ctx.lineTo(getX(i), getY(scores[i]));
-        ctx.stroke();
+        const segColor = colorForPlddt((scores[i - 1] + scores[i]) * 0.5);
+        const xi = getX(i), yi = getY(scores[i]);
+        if (segColor !== runColor) {
+          ctx.stroke();
+          runColor = segColor;
+          ctx.strokeStyle = runColor;
+          ctx.beginPath();
+          ctx.moveTo(getX(i - 1), getY(scores[i - 1]));
+        }
+        ctx.lineTo(xi, yi);
       }
+      ctx.stroke();
 
       // Interactive hover / selected residue crosshair & dot
       const activeIdx = plddtHoverIdx != null
@@ -3032,7 +3217,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
     plddtCanvas.addEventListener('mousemove', function(e) {
       const resIdx = plddtEventToIdx(e);
-      if (resIdx == null) return;
+      if (resIdx == null || resIdx === plddtHoverIdx) return;
       plddtHoverIdx = resIdx;
       const resNo = resIdx + (AF_DATA.residue_start || 1);
       const val = AF_DATA.plddt_scores[resIdx];
@@ -3132,6 +3317,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       if (AF_DATA.overall_pae_status) {
         document.getElementById('architecture-badge').textContent = String(AF_DATA.overall_pae_status);
       }
+      if (nextData.secondary_structure) {
+        applySecondaryStructureToModel();
+      }
       paeState.cachedKey = '';
       populateFocusSelector();
       populateDomainsTable();
@@ -3175,6 +3363,79 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 """
 
 
+def _plddt_badge_class(global_plddt: float) -> str:
+    if global_plddt >= 90:
+        return "badge-plddt-high"
+    if global_plddt >= 70:
+        return "badge-plddt-conf"
+    if global_plddt >= 50:
+        return "badge-plddt-low"
+    return "badge-plddt-vlow"
+
+
+def _build_domain_summaries(domains: List[Dict[str, Any]], scores: List[float]) -> List[Dict[str, Any]]:
+    summaries: List[Dict[str, Any]] = []
+    for domain in domains:
+        start_res, end_res = domain["start_res"], domain["end_res"]
+        domain_scores = scores[start_res - 1 : end_res]
+        mean_plddt = sum(domain_scores) / len(domain_scores) if domain_scores else 0.0
+        summaries.append({
+            "domain_id": domain["domain_id"],
+            "start_res": start_res,
+            "end_res": end_res,
+            "length": domain["length"],
+            "mean_intra_pae": domain["mean_intra_pae"],
+            "mean_plddt": round(mean_plddt, 1),
+            "status": domain["status"],
+        })
+    return summaries
+
+
+def _render_warnings_html(warnings: List[Any]) -> str:
+    if not warnings:
+        return ""
+    warn_items = "".join(f"<li>{html.escape(str(w), quote=True)}</li>" for w in warnings)
+    return f"<div class='alert-box alert-warning'><strong>Structural Warnings</strong><ul>{warn_items}</ul></div>"
+
+
+def _read_structure_and_ss(
+    pdb_path: Optional[pathlib.Path],
+    cif_path: Optional[pathlib.Path],
+    seq_len: int,
+    residue_start: int,
+) -> Tuple[str, str, str]:
+    """Read 3D coordinates (preferring PDB) and extract secondary structure without unnecessary CIF reads."""
+    pdb_text = ""
+    if pdb_path is not None:
+        try:
+            pdb_text = pathlib.Path(pdb_path).read_text(encoding="utf-8", errors="ignore")
+        except FileNotFoundError:
+            pass
+
+    if pdb_text:
+        cif_ss: Optional[str] = None
+        if cif_path is not None:
+            try:
+                with pathlib.Path(cif_path).open("r", encoding="utf-8", errors="ignore") as f:
+                    cif_ss = _parse_cif_secondary_structure_lines(f, seq_len, residue_start)
+            except FileNotFoundError:
+                pass
+        secondary_structure = cif_ss if cif_ss is not None else _compute_pdb_secondary_structure(
+            pdb_text, seq_len, residue_start
+        )
+        return pdb_text, "pdb", secondary_structure
+
+    cif_text = ""
+    if cif_path is not None:
+        try:
+            cif_text = pathlib.Path(cif_path).read_text(encoding="utf-8", errors="ignore")
+        except FileNotFoundError:
+            pass
+    if cif_text:
+        return cif_text, "cif", extract_secondary_structure("", cif_text, seq_len, residue_start)
+    return "", "pdb", "c" * max(0, seq_len)
+
+
 def generate_dashboard(
     pdb_path: Optional[pathlib.Path],
     cif_path: Optional[pathlib.Path],
@@ -3189,7 +3450,6 @@ def generate_dashboard(
     output_html_path.parent.mkdir(parents=True, exist_ok=True)
     metadata_path = pathlib.Path(metadata_path)
 
-    # 1. Parse Metadata & pLDDT
     if plddt_res is None:
         plddt_source = pdb_path or cif_path or metadata_path
         scores, meta = extract_plddt(plddt_source)
@@ -3197,52 +3457,14 @@ def generate_dashboard(
     else:
         scores = plddt_res["per_residue_plddt"]
 
-    # 2. Parse PAE (optional when AFDB entry lacks paeDocUrl)
     if pae_res is None:
-        if pae_path is not None:
-            pae_res = analyze_pae_matrix(pathlib.Path(pae_path))
-        else:
-            pae_res = {
-                "sequence_length": len(scores),
-                "max_pae_scale": 31.75,
-                "detected_domains": [],
-                "domain_count": 0,
-                "inter_domain_flexibility": [],
-                "overall_pae_status": "PAE Data Unavailable",
-                "conclusion": "No PAE matrix was available for domain analysis.",
-                "warnings": ["[!] WARNING: PAE matrix was not retrieved."],
-                "matrix": []
-            }
+        pae_res = (
+            analyze_pae_matrix(pathlib.Path(pae_path))
+            if pae_path is not None
+            else make_unavailable_pae_result(len(scores))
+        )
 
-    # 3. Read 3D structure coordinates (PDB preferred, fallback to mmCIF)
-    pdb_text = ""
-    cif_text = ""
-    if pdb_path and pathlib.Path(pdb_path).exists():
-        pdb_text = pathlib.Path(pdb_path).read_text(encoding="utf-8", errors="ignore")
-    if cif_path and pathlib.Path(cif_path).exists():
-        cif_text = pathlib.Path(cif_path).read_text(encoding="utf-8", errors="ignore")
-
-    if pdb_text:
-        structure_text = pdb_text
-        structure_format = "pdb"
-    elif cif_text:
-        structure_text = cif_text
-        structure_format = "cif"
-    else:
-        structure_text = ""
-        structure_format = "pdb"
-
-    # Read Metadata info safely (handling UTF-8 BOM and explicit JSON nulls)
-    meta_json = json.loads(metadata_path.read_text(encoding="utf-8-sig"))
-    if isinstance(meta_json, list):
-        if not meta_json or not isinstance(meta_json[0], dict):
-            raise ValueError(f"Malformed AlphaFold metadata JSON in {metadata_path}")
-        entry_meta = meta_json[0]
-    elif isinstance(meta_json, dict):
-        entry_meta = meta_json
-    else:
-        raise ValueError(f"Malformed AlphaFold metadata JSON in {metadata_path}")
-
+    entry_meta = load_metadata_entry(metadata_path)
     protein_name = str(entry_meta.get("uniprotDescription") or "Protein Structure Model")
     gene = str(entry_meta.get("gene") or "N/A")
     organism = str(entry_meta.get("organismScientificName") or "Unknown")
@@ -3259,20 +3481,13 @@ def generate_dashboard(
     seq_len = plddt_res["sequence_length"]
     global_plddt = plddt_res["mean_plddt"]
 
-    # pLDDT Badge class
-    if global_plddt >= 90:
-        plddt_badge = "badge-plddt-high"
-    elif global_plddt >= 70:
-        plddt_badge = "badge-plddt-conf"
-    elif global_plddt >= 50:
-        plddt_badge = "badge-plddt-low"
-    else:
-        plddt_badge = "badge-plddt-vlow"
+    structure_text, structure_format, secondary_structure = _read_structure_and_ss(
+        pdb_path, cif_path, seq_len, residue_start
+    )
 
     downstream_rec = build_downstream_recommendation(plddt_res, pae_res)
     system_theme = detect_system_theme()
 
-    # Provenance line
     prov_parts = [f"AFDB {entry_id}", f"UniProt {uniprot_acc}"]
     if latest_version is not None:
         prov_parts.append(f"v{latest_version}")
@@ -3280,27 +3495,10 @@ def generate_dashboard(
         prov_parts.append(f"Model {created_date}")
     provenance_text = " | ".join(prov_parts)
 
-    # Combine domain pLDDT means
-    domains_data = []
-    for d in pae_res["detected_domains"]:
-        s, e = d["start_res"], d["end_res"]
-        d_scores = scores[s - 1 : e]
-        d_mean_plddt = sum(d_scores) / len(d_scores) if d_scores else 0.0
-        domains_data.append({
-            "domain_id": d["domain_id"],
-            "start_res": s,
-            "end_res": e,
-            "length": d["length"],
-            "mean_intra_pae": d["mean_intra_pae"],
-            "mean_plddt": round(d_mean_plddt, 1),
-            "status": d["status"]
-        })
-
+    domains_data = _build_domain_summaries(pae_res["detected_domains"], scores)
     raw_pae_matrix = pae_res.get("matrix") or []
     display_pae_matrix = _downsample_pae_matrix(raw_pae_matrix, max_dim=MAX_PAE_DISPLAY_DIM)
-    secondary_structure = extract_secondary_structure(pdb_text, cif_text, seq_len, residue_start)
 
-    # Prepare Data Payload
     data_payload = {
         "entry_id": entry_id,
         "uniprot_accession": uniprot_acc,
@@ -3327,15 +3525,7 @@ def generate_dashboard(
         "overall_pae_status": pae_res["overall_pae_status"]
     }
 
-    # Warnings HTML (escaped)
-    all_warnings = plddt_res["warnings"] + pae_res["warnings"]
-    warnings_html = ""
-    if all_warnings:
-        warn_items = "".join(
-            f"<li>{html.escape(str(w), quote=True)}</li>"
-            for w in all_warnings
-        )
-        warnings_html = f"<div class='alert-box alert-warning'><strong>Structural Warnings</strong><ul>{warn_items}</ul></div>"
+    warnings_html = _render_warnings_html(plddt_res["warnings"] + pae_res["warnings"])
 
     # Single-pass replacement prevents cross-token expansion and XSS injection
     replacements = {
@@ -3346,7 +3536,7 @@ def generate_dashboard(
         "__ENTRY_ID__": html.escape(entry_id, quote=True),
         "__SEQ_LEN__": str(seq_len),
         "__GLOBAL_PLDDT__": f"{global_plddt:.1f}",
-        "__PLDDT_BADGE_CLASS__": plddt_badge,
+        "__PLDDT_BADGE_CLASS__": _plddt_badge_class(global_plddt),
         "__ARCHITECTURE_STATUS__": html.escape(str(pae_res["overall_pae_status"]), quote=True),
         "__PCT_VHIGH__": f"{plddt_res['distribution']['very_high_gt_90']['percentage']:.1f}",
         "__PCT_CONF__": f"{plddt_res['distribution']['confident_70_90']['percentage']:.1f}",
@@ -3359,8 +3549,7 @@ def generate_dashboard(
         "__PDB_DATA__": _escape_json_for_script(structure_text),
         "__DATA_JSON__": _escape_json_for_script(data_payload),
     }
-    token_re = re.compile("|".join(re.escape(k) for k in replacements))
-    html_content = token_re.sub(lambda m: replacements[m.group(0)], HTML_TEMPLATE)
+    html_content = _TEMPLATE_TOKEN_RE.sub(lambda m: replacements[m.group(0)], HTML_TEMPLATE)
 
     output_html_path.write_text(html_content, encoding="utf-8")
     return output_html_path
@@ -3379,30 +3568,31 @@ def main():
 
     args = parser.parse_args()
 
-    if not args.metadata.strip():
-        parser.error("--metadata must be a non-empty file path.")
-    if not args.output_html.strip():
-        parser.error("--output-html must be a non-empty file path.")
-    if args.pae is not None and not args.pae.strip():
-        parser.error("--pae must be a non-empty file path when specified.")
-    if args.pdb is not None and not args.pdb.strip():
-        parser.error("--pdb must be a non-empty file path when specified.")
-    if args.cif is not None and not args.cif.strip():
-        parser.error("--cif must be a non-empty file path when specified.")
+    for flag, value, required in (
+        ("--metadata", args.metadata, True),
+        ("--output-html", args.output_html, True),
+        ("--pae", args.pae, False),
+        ("--pdb", args.pdb, False),
+        ("--cif", args.cif, False),
+    ):
+        if required and not value.strip():
+            parser.error(f"{flag} must be a non-empty file path.")
+        if not required and value is not None and not value.strip():
+            parser.error(f"{flag} must be a non-empty file path when specified.")
 
     try:
-        pdb_p = pathlib.Path(args.pdb) if args.pdb is not None else None
-        cif_p = pathlib.Path(args.cif) if args.cif is not None else None
-        meta_p = pathlib.Path(args.metadata)
-        pae_p = pathlib.Path(args.pae) if args.pae is not None else None
-        out_p = pathlib.Path(args.output_html)
+        pdb_path = pathlib.Path(args.pdb) if args.pdb is not None else None
+        cif_path = pathlib.Path(args.cif) if args.cif is not None else None
+        metadata_path = pathlib.Path(args.metadata)
+        pae_path = pathlib.Path(args.pae) if args.pae is not None else None
+        output_html_path = pathlib.Path(args.output_html)
 
         result_path = generate_dashboard(
-            pdb_path=pdb_p,
-            cif_path=cif_p,
-            metadata_path=meta_p,
-            pae_path=pae_p,
-            output_html_path=out_p
+            pdb_path=pdb_path,
+            cif_path=cif_path,
+            metadata_path=metadata_path,
+            pae_path=pae_path,
+            output_html_path=output_html_path
         )
 
         print("=" * 72)
