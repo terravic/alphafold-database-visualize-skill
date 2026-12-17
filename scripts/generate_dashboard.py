@@ -3333,7 +3333,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const sseUrl = params.get('sse');
       if (!sseUrl || typeof EventSource === 'undefined') return;
       try {
-        const es = new EventSource(sseUrl);
+        const resolved = new URL(sseUrl, window.location.href);
+        if (
+          (resolved.protocol !== 'http:' && resolved.protocol !== 'https:') ||
+          window.location.origin === 'null' ||
+          resolved.origin !== window.location.origin
+        ) {
+          return;
+        }
+        const es = new EventSource(resolved.href);
         es.onmessage = function(ev) {
           try {
             window.applyDashboardState(JSON.parse(ev.data));

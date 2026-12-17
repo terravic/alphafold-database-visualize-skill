@@ -1,6 +1,7 @@
 import json
 import pathlib
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -229,6 +230,56 @@ class TestGenerateDashboard(unittest.TestCase):
         )
         ss = extract_secondary_structure("", sample_cif, seq_len=10, residue_start=1)
         self.assertEqual(ss, "chhhhcsssc")
+
+    def test_sse_rejects_cross_origin_and_opaque_origin_urls(self):
+        pdb_p = self.sample_dir / "AF-SYNTH01-F1-model_v4.pdb"
+        meta_p = self.sample_dir / "AF-SYNTH01-F1-metadata.json"
+        out_html = self.out_dir / "sse_check.html"
+        generate_dashboard(pdb_path=pdb_p, cif_path=None, metadata_path=meta_p, pae_path=None, output_html_path=out_html)
+        html_text = out_html.read_text(encoding="utf-8")
+
+        self.assertIn("new URL(sseUrl, window.location.href)", html_text)
+        self.assertIn("resolved.origin !== window.location.origin", html_text)
+        self.assertIn("window.location.origin === 'null'", html_text)
+
+        node_bin = shutil.which("node")
+        if node_bin:
+            fn_match = re.search(r"function initOptionalSse\(\)\s*\{.*?\n    \}", html_text, re.S)
+            self.assertIsNotNone(fn_match)
+            probe_js = (
+                fn_match.group(0)
+                + "\n"
+                + """
+const assert = require('assert');
+function runCase(loc, query) {
+  const opened = [];
+  global.window = {
+    location: Object.assign({ protocol: 'https:', origin: 'https://trusted.example', href: 'https://trusted.example/dashboard.html' + query, search: query }, loc),
+    applyDashboardState() {}
+  };
+  global.EventSource = function(u) { opened.push(u); };
+  initOptionalSse();
+  return opened;
+}
+assert.deepStrictEqual(runCase({}, '?sse=https://evil.example/stream'), []);
+assert.deepStrictEqual(runCase({}, '?sse=//evil.example/stream'), []);
+assert.deepStrictEqual(runCase({}, '?sse=javascript:alert(1)'), []);
+assert.deepStrictEqual(runCase({ origin: 'null' }, '?sse=/events'), []);
+assert.deepStrictEqual(runCase({}, '?sse=/events'), ['https://trusted.example/events']);
+"""
+            )
+            proc = subprocess.run([node_bin, "-e", probe_js], capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_committed_dashboard_in_sync_for_idr_fields_and_sse_guard(self):
+        committed = REPO_ROOT / "dashboard.html"
+        self.assertTrue(committed.is_file())
+        html_text = committed.read_text(encoding="utf-8")
+        self.assertIn("seg.start_res", html_text)
+        self.assertIn("seg.end_res", html_text)
+        self.assertNotIn("seg.start - 1", html_text)
+        self.assertNotIn("seg.end - 1", html_text)
+        self.assertIn("resolved.origin !== window.location.origin", html_text)
 
 
 if __name__ == "__main__":
