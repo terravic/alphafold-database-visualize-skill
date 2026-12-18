@@ -11,8 +11,10 @@ import argparse
 import itertools
 import json
 import math
+import os
 import pathlib
 import sys
+import tempfile
 from typing import Any, Dict, List, Tuple
 
 # AlphaFold's standard PAE scale cap in Angstroms when max_predicted_aligned_error is omitted.
@@ -53,10 +55,27 @@ def _is_positive_int(val: Any) -> bool:
     return not isinstance(val, bool) and isinstance(val, int) and val >= 1
 
 
+def _atomic_write_text(dest: pathlib.Path, text: str) -> None:
+    """Write UTF-8 text atomically via temp file + os.replace (safe on POSIX and Windows)."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+    tmp_path = pathlib.Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(text.encode("utf-8"))
+        os.replace(str(tmp_path), str(dest))
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def _parse_max_pae(raw: Any, default: float = DEFAULT_MAX_PAE) -> float:
     if raw is None:
         return default
-    if not _is_finite_number(raw):
+    if not _is_finite_number(raw) or float(raw) <= 0.0:
         raise ValueError(f"Invalid max_predicted_aligned_error value: {raw!r}")
     return float(raw)
 
@@ -169,7 +188,7 @@ def parse_flattened_pae_list(data: List[Dict[str, Any]]) -> Tuple[List[List[floa
             raise ValueError(f"Expected dict entry in PAE triplet list, got {type(item).__name__}")
         res1 = item.get("residue1")
         res2 = item.get("residue2")
-        dist = item.get("distance", 0.0)
+        dist = item.get("distance")
         if not (_is_positive_int(res1) and _is_positive_int(res2)):
             raise ValueError(f"PAE residue indices must be integers >= 1, got ({res1!r}, {res2!r}).")
         if not _is_finite_number(dist):
@@ -181,7 +200,7 @@ def parse_flattened_pae_list(data: List[Dict[str, Any]]) -> Tuple[List[List[floa
 
     matrix = [[0.0] * max_r for _ in range(max_r)]
     for item in data:
-        matrix[item["residue1"] - 1][item["residue2"] - 1] = float(item.get("distance", 0.0))
+        matrix[item["residue1"] - 1][item["residue2"] - 1] = float(item["distance"])
     return matrix, max_dist if max_dist > 0 else DEFAULT_MAX_PAE
 
 
@@ -422,9 +441,7 @@ def main():
         if args.json_out is not None:
             # Exclude full NxN matrix from summary JSON to keep it lightweight
             summary_dict = {k: v for k, v in analysis.items() if k != "matrix"}
-            json_out_path = pathlib.Path(args.json_out)
-            json_out_path.parent.mkdir(parents=True, exist_ok=True)
-            json_out_path.write_text(json.dumps(summary_dict, indent=2, allow_nan=False), encoding="utf-8")
+            _atomic_write_text(pathlib.Path(args.json_out), json.dumps(summary_dict, indent=2, allow_nan=False))
 
     except Exception as err:
         print(f"Error: {err}", file=sys.stderr)

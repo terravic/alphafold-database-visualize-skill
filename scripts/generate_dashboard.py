@@ -28,12 +28,14 @@ if __package__:
     from .analyze_plddt import (
         CLASSIFICATION_DISORDERED,
         CLASSIFICATION_WELL_FOLDED,
+        _atomic_write_text,
         analyze_plddt_scores,
         extract_plddt,
         iter_cif_loop_rows,
         load_metadata_entry,
     )
     from .analyze_pae import (
+        DEFAULT_MAX_PAE,
         PAE_UNAVAILABLE_STATUS,
         analyze_pae_matrix,
         make_unavailable_pae_result,
@@ -45,12 +47,14 @@ else:
     from analyze_plddt import (
         CLASSIFICATION_DISORDERED,
         CLASSIFICATION_WELL_FOLDED,
+        _atomic_write_text,
         analyze_plddt_scores,
         extract_plddt,
         iter_cif_loop_rows,
         load_metadata_entry,
     )
     from analyze_pae import (
+        DEFAULT_MAX_PAE,
         PAE_UNAVAILABLE_STATUS,
         analyze_pae_matrix,
         make_unavailable_pae_result,
@@ -243,8 +247,8 @@ def _parse_cif_secondary_structure_lines(
         if col_indices is not cached_cols:
             cached_cols = col_indices
             t_idx = col_indices.get("_struct_conf.conf_type_id")
-            b_idx = col_indices.get("_struct_conf.beg_label_seq_id")
-            e_idx = col_indices.get("_struct_conf.end_label_seq_id")
+            b_idx = col_indices.get("_struct_conf.beg_label_seq_id", col_indices.get("_struct_conf.beg_auth_seq_id"))
+            e_idx = col_indices.get("_struct_conf.end_label_seq_id", col_indices.get("_struct_conf.end_auth_seq_id"))
         if t_idx is None or b_idx is None or e_idx is None:
             continue
         try:
@@ -849,11 +853,19 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       font-size: 0.77rem;
       font-weight: 500;
       cursor: pointer;
-      outline: none;
     }
 
     select:hover {
       background-color: var(--bg-subtle);
+    }
+
+    .theme-icon-btn:focus-visible,
+    .cam-btn:focus-visible,
+    .pae-zoom-btn:focus-visible,
+    select:focus-visible,
+    tbody tr.domain-row:focus-visible {
+      outline: 2px solid var(--viz-teal);
+      outline-offset: 2px;
     }
 
     .toggle-control {
@@ -1302,7 +1314,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         </div>
         <div class="card-body">
           <div class="heatmap-wrapper">
-            <canvas id="pae-canvas" width="470" height="470"></canvas>
+            <canvas id="pae-canvas" width="470" height="470" role="img" aria-label="Predicted Aligned Error (PAE) matrix heatmap"></canvas>
             <div id="pae-info" class="heatmap-tooltip">Hover for crosshairs &bull; Drag to zoom region &bull; Click to inspect residue</div>
           </div>
 
@@ -1327,7 +1339,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           <span id="plddt-hover-text" class="header-readout">Residue: --</span>
         </div>
         <div class="card-body">
-          <canvas id="plddt-canvas" height="215"></canvas>
+          <canvas id="plddt-canvas" height="215" role="img" aria-label="Per-residue pLDDT confidence profile chart"></canvas>
 
           <div class="metrics-strip">
             <div class="metric-cell">
@@ -1626,11 +1638,20 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       return PALETTE.teal;
     }
 
+    function residueToRelIndex(resNo) {
+      return resNo - (AF_DATA.residue_start || 1) + 1;
+    }
+
+    function relIndexToResidue(relIdx) {
+      return relIdx + (AF_DATA.residue_start || 1) - 1;
+    }
+
     function getDomainIndexForResidue(resNo) {
       if (!AF_DATA.domains) return -1;
+      const relRes = residueToRelIndex(resNo);
       for (let i = 0; i < AF_DATA.domains.length; i++) {
         const d = AF_DATA.domains[i];
-        if (resNo >= d.start_res && resNo <= d.end_res) return i;
+        if (relRes >= d.start_res && relRes <= d.end_res) return i;
       }
       return -1;
     }
@@ -1667,7 +1688,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       // Sync table selection highlight
       const rows = document.querySelectorAll('#domains-table-body tr.domain-row');
       rows.forEach(function(row, i) {
-        row.classList.toggle('selected-row', i === idx);
+        const active = i === idx;
+        row.classList.toggle('selected-row', active);
+        row.setAttribute('aria-selected', active ? 'true' : 'false');
       });
 
       // Sync 3D view focus & zoom
@@ -1676,7 +1699,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         if (idx >= 0 && AF_DATA.domains && AF_DATA.domains[idx]) {
           const d = AF_DATA.domains[idx];
           const resRange = [];
-          for (let r = d.start_res; r <= d.end_res; r++) resRange.push(r);
+          for (let r = d.start_res; r <= d.end_res; r++) resRange.push(relIndexToResidue(r));
           glViewer.zoomTo({ resi: resRange }, 400);
         } else {
           glViewer.zoomTo({}, 400);
@@ -1727,23 +1750,33 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         const headers = [];
         let inAtomLoop = false;
         let seenAtomRow = false;
-        let iGrp = -1, iAtom = -1, iX = -1, iY = -1, iZ = -1, iB = -1, iSeq = -1, iComp = -1;
+        let iGrp = -1, iAlt = -1, iAtom = -1, iX = -1, iY = -1, iZ = -1, iB = -1, iSeq = -1, iComp = -1;
         for (let i = 0; i < lines.length; i++) {
           const line = lines[i].trim();
-          if (line === 'loop_') {
+          if (line === 'loop_' || line.startsWith('loop_ ') || line.startsWith('loop_\\t')) {
             headers.length = 0;
             inAtomLoop = false;
             seenAtomRow = false;
             continue;
           }
-          if (line.startsWith('_atom_site.')) {
-            headers.push(line);
+          if (line.startsWith('_atom_site.') && !seenAtomRow) {
+            headers.push(line.split(/\\s+/)[0]);
             inAtomLoop = true;
             continue;
           }
           if (inAtomLoop) {
-            if (!line || line.startsWith('#') || line.startsWith('_')) {
+            if (
+              !line ||
+              line.startsWith('#') ||
+              line.startsWith('_') ||
+              line.startsWith('data_') ||
+              line.startsWith('save_') ||
+              line.startsWith('stop_') ||
+              line.startsWith('global_')
+            ) {
               if (seenAtomRow) break;
+              inAtomLoop = false;
+              headers.length = 0;
               continue;
             }
             const parts = line.split(/\\s+/);
@@ -1751,24 +1784,29 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             if (!seenAtomRow) {
               seenAtomRow = true;
               iGrp = headers.indexOf('_atom_site.group_PDB');
+              iAlt = headers.indexOf('_atom_site.label_alt_id');
               iAtom = headers.indexOf('_atom_site.label_atom_id');
+              if (iAtom < 0) iAtom = headers.indexOf('_atom_site.auth_atom_id');
               iX = headers.indexOf('_atom_site.Cartn_x');
               iY = headers.indexOf('_atom_site.Cartn_y');
               iZ = headers.indexOf('_atom_site.Cartn_z');
               iB = headers.indexOf('_atom_site.B_iso_or_equiv');
               iSeq = headers.indexOf('_atom_site.label_seq_id');
+              if (iSeq < 0) iSeq = headers.indexOf('_atom_site.auth_seq_id');
               iComp = headers.indexOf('_atom_site.label_comp_id');
+              if (iComp < 0) iComp = headers.indexOf('_atom_site.auth_comp_id');
             }
-            const grp = parts[iGrp];
-            if (grp !== 'ATOM') continue;
+            if (iAtom < 0 || iX < 0 || iY < 0 || iZ < 0 || iSeq < 0) continue;
+            if (iGrp >= 0 && parts[iGrp] !== 'ATOM') continue;
+            if (iAlt >= 0 && parts[iAlt] !== '.' && parts[iAlt] !== '?' && parts[iAlt] !== 'A') continue;
             const atomId = parts[iAtom];
             if (!atomId || atomId.charAt(0) === 'H') continue;
             const x = parseFloat(parts[iX]);
             const y = parseFloat(parts[iY]);
             const z = parseFloat(parts[iZ]);
-            const b = parseFloat(parts[iB]);
+            const b = iB >= 0 ? parseFloat(parts[iB]) : 70;
             const resi = parseInt(parts[iSeq], 10);
-            const resn = parts[iComp] || 'ALA';
+            const resn = (iComp >= 0 && parts[iComp]) ? parts[iComp] : 'ALA';
             if (Number.isNaN(x) || Number.isNaN(y) || Number.isNaN(z) || Number.isNaN(resi)) continue;
             if (!resMap[resi]) {
               resMap[resi] = { resi: resi, resn: resn, b: Number.isNaN(b) ? 70 : b, ca: null, sc: null, scDist: -1 };
@@ -1778,9 +1816,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
             if (atomId === 'CA') {
               rec.ca = { x: x, y: y, z: z };
               if (!Number.isNaN(b)) rec.b = b;
+              if (rec.sc && rec.scDist < 0) {
+                rec.scDist = (rec.sc.x - x) * (rec.sc.x - x) + (rec.sc.y - y) * (rec.sc.y - y) + (rec.sc.z - z) * (rec.sc.z - z);
+              }
             } else if (!isBackbone[atomId]) {
               if (!rec.sc) {
                 rec.sc = { x: x, y: y, z: z };
+                if (rec.ca) {
+                  rec.scDist = (x - rec.ca.x) * (x - rec.ca.x) + (y - rec.ca.y) * (y - rec.ca.y) + (z - rec.ca.z) * (z - rec.ca.z);
+                }
               } else if (rec.ca) {
                 const d2 = (x - rec.ca.x) * (x - rec.ca.x) + (y - rec.ca.y) * (y - rec.ca.y) + (z - rec.ca.z) * (z - rec.ca.z);
                 if (d2 > rec.scDist) {
@@ -1814,9 +1858,15 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           if (atomId === 'CA') {
             rec.ca = { x: x, y: y, z: z };
             if (!Number.isNaN(b)) rec.b = b;
+            if (rec.sc && rec.scDist < 0) {
+              rec.scDist = (rec.sc.x - x) * (rec.sc.x - x) + (rec.sc.y - y) * (rec.sc.y - y) + (rec.sc.z - z) * (rec.sc.z - z);
+            }
           } else if (!isBackbone[atomId]) {
             if (!rec.sc) {
               rec.sc = { x: x, y: y, z: z };
+              if (rec.ca) {
+                rec.scDist = (x - rec.ca.x) * (x - rec.ca.x) + (y - rec.ca.y) * (y - rec.ca.y) + (z - rec.ca.z) * (z - rec.ca.z);
+              }
             } else if (rec.ca) {
               const d2 = (x - rec.ca.x) * (x - rec.ca.x) + (y - rec.ca.y) * (y - rec.ca.y) + (z - rec.ca.z) * (z - rec.ca.z);
               if (d2 > rec.scDist) {
@@ -1910,30 +1960,38 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const hud = document.getElementById('viewer-hud');
       if (hud) hud.textContent = '3D Shaded Canvas • Drag to rotate • Scroll to zoom';
 
-      // Precompute static 3D Catmull-Rom ribbon knots once so spin/drag only projects them
-      const subSteps = 3;
-      const spline3d = [];
-      for (let i = 0; i < centered.length - 1; i++) {
-        const p0 = centered[Math.max(0, i - 1)];
-        const p1 = centered[i];
-        const p2 = centered[i + 1];
-        const p3 = centered[Math.min(centered.length - 1, i + 2)];
-        const isStrandEnd = p1.ss === 's' && p2.ss !== 's';
-        for (let s = 0; s < subSteps; s++) {
-          const t = s / subSteps;
-          const c3 = catmullRom3(p0, p1, p2, p3, t);
-          spline3d.push({
-            x: c3.x, y: c3.y, z: c3.z,
-            resIdx: i, ss: p1.ss,
-            arrowTaper: isStrandEnd ? (1 - t) : null
-          });
+      function buildSplineKnots(pts) {
+        const subSteps = 3;
+        const knots = [];
+        for (let i = 0; i < pts.length - 1; i++) {
+          const p0 = pts[Math.max(0, i - 1)];
+          const p1 = pts[i];
+          const p2 = pts[i + 1];
+          const p3 = pts[Math.min(pts.length - 1, i + 2)];
+          const isStrandEnd = p1.ss === 's' && p2.ss !== 's';
+          for (let s = 0; s < subSteps; s++) {
+            const t = s / subSteps;
+            const c3 = catmullRom3(p0, p1, p2, p3, t);
+            knots.push({
+              x: c3.x, y: c3.y, z: c3.z,
+              resIdx: i, ss: p1.ss,
+              arrowTaper: isStrandEnd ? (1 - t) : null
+            });
+          }
         }
+        return knots;
       }
+
+      // Precompute static 3D Catmull-Rom ribbon knots once so spin/drag only projects them
+      const spline3d = buildSplineKnots(centered);
 
       softwareProjState = {
         canvas: canvas,
         points: centered,
         spline3d: spline3d,
+        rebuildSpline: function() {
+          this.spline3d = buildSplineKnots(this.points);
+        },
         maxR: maxR,
         rotX: 0.32,
         rotY: 0.48,
@@ -1945,6 +2003,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       };
 
       canvas.addEventListener('mousedown', function(e) {
+        if (e.button !== 0) return;
         softwareProjState.dragging = true;
         softwareProjState.lastX = e.clientX;
         softwareProjState.lastY = e.clientY;
@@ -2347,8 +2406,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         ctx.textAlign = 'center';
         AF_DATA.domains.forEach(function(d, idx) {
           let sx = 0, sy = 0, cnt = 0;
+          const absStart = relIndexToResidue(d.start_res);
+          const absEnd = relIndexToResidue(d.end_res);
           projected.forEach(function(pt) {
-            if (pt.resi >= d.start_res && pt.resi <= d.end_res) {
+            if (pt.resi >= absStart && pt.resi <= absEnd) {
               sx += pt.sx; sy += pt.sy; cnt++;
             }
           });
@@ -2467,11 +2528,11 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       if (!model) return;
       AF_DATA.domains.forEach(function(d, idx) {
         try {
-          const midRes = Math.round((d.start_res + d.end_res) / 2);
+          const midRes = relIndexToResidue(Math.round((d.start_res + d.end_res) / 2));
           let atoms = model.selectedAtoms({ resi: midRes, atom: 'CA' });
           if (!atoms || atoms.length === 0) {
             const range = [];
-            for (let r = d.start_res; r <= d.end_res; r++) range.push(r);
+            for (let r = d.start_res; r <= d.end_res; r++) range.push(relIndexToResidue(r));
             atoms = model.selectedAtoms({ resi: range, atom: 'CA' });
           }
           if (!atoms || atoms.length === 0) return;
@@ -2522,7 +2583,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       if (selectedDomainIdx >= 0 && AF_DATA.domains && AF_DATA.domains[selectedDomainIdx]) {
         const d = AF_DATA.domains[selectedDomainIdx];
         const focusRes = [];
-        for (let r = d.start_res; r <= d.end_res; r++) focusRes.push(r);
+        for (let r = d.start_res; r <= d.end_res; r++) focusRes.push(relIndexToResidue(r));
         glViewer.setStyle({}, { cartoon: { style: 'oval', color: tokens.textSecondary, opacity: 0.22, thickness: 0.25 } });
         glViewer.setStyle({ resi: focusRes }, buildPrimaryStyle(styleType, colorSpec, 1.0));
         if (styleType === 'cartoon_sidechains') {
@@ -2619,6 +2680,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       if (sel) sel.value = 'all';
       document.querySelectorAll('#domains-table-body tr.domain-row').forEach(function(row) {
         row.classList.remove('selected-row');
+        row.setAttribute('aria-selected', 'false');
       });
       if (softwareProjState) {
         softwareProjState.rotX = 0.35;
@@ -2717,13 +2779,14 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       const n = matrix.length;
       const origLen = AF_DATA.pae_orig_length || n;
+      const maxPae = (typeof AF_DATA.max_pae_scale === 'number' && AF_DATA.max_pae_scale > 0) ? AF_DATA.max_pae_scale : 31.75;
       const vStart = Math.max(1, Math.min(origLen, paeState.start));
       const vEnd = Math.max(vStart, Math.min(origLen, paeState.end));
       const span = Math.max(1, vEnd - vStart + 1);
       const plotPx = Math.round(box.size);
 
       // Cache rendered heatmap pixel buffer for fast hover crosshairs
-      const cacheKey = getActiveTheme() + ':' + vStart + ':' + vEnd + ':' + plotPx + ':' + n;
+      const cacheKey = getActiveTheme() + ':' + vStart + ':' + vEnd + ':' + plotPx + ':' + n + ':' + maxPae;
       if (paeState.cachedKey !== cacheKey || !paeState.cachedImage) {
         const off = document.createElement('canvas');
         off.width = plotPx;
@@ -2745,7 +2808,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
           const rowOffset = py * plotPx * 4;
           for (let px = 0; px < plotPx; px++) {
             const val = row[mjMap[px]];
-            const norm = (val < 0 ? 0 : (val > 31.75 ? 31.75 : val)) / 31.75;
+            const norm = (val < 0 ? 0 : (val > maxPae ? maxPae : val)) / maxPae;
             let r, g, b;
             if (norm <= 0.333) {
               const t = norm / 0.333;
@@ -2861,7 +2924,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       // Highlighted residue marker on diagonal (from pLDDT hover or click)
       const diagRes = highlightedResidue != null
-        ? highlightedResidue
+        ? residueToRelIndex(highlightedResidue)
         : (plddtHoverIdx != null ? plddtHoverIdx + 1 : null);
       if (diagRes != null && diagRes >= vStart && diagRes <= vEnd) {
         const dx = resToX(diagRes + 0.5);
@@ -2963,6 +3026,9 @@ HTML_TEMPLATE = """<!DOCTYPE html>
     }
 
     paeCanvas.addEventListener('mousedown', function(e) {
+      if (e.button !== 0) return;
+      const matrix = AF_DATA.pae_matrix;
+      if (!matrix || matrix.length === 0) return;
       const hit = paeEventToCoords(e);
       if (!hit) return;
       paeState.dragStart = { x: hit.px, y: hit.py, resX: hit.resX, resY: hit.resY };
@@ -2991,10 +3057,12 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       const matX = Math.min(n - 1, Math.floor(((hit.resX - 1) / origLen) * n));
       const matY = Math.min(n - 1, Math.floor(((hit.resY - 1) / origLen) * n));
       const err = matrix[matY][matX];
-      const dY = getDomainForResidue(hit.resY);
-      const dX = getDomainForResidue(hit.resX);
+      const absY = relIndexToResidue(hit.resY);
+      const absX = relIndexToResidue(hit.resX);
+      const dY = getDomainForResidue(absY);
+      const dX = getDomainForResidue(absX);
       document.getElementById('pae-info').textContent =
-        'Scored ' + hit.resY + ' (' + dY + ') vs Aligned ' + hit.resX + ' (' + dX + ') | PAE = ' + err.toFixed(1) + ' Å';
+        'Scored ' + absY + ' (' + dY + ') vs Aligned ' + absX + ' (' + dX + ') | PAE = ' + err.toFixed(1) + ' Å';
       drawHeatmap();
     });
 
@@ -3016,7 +3084,7 @@ HTML_TEMPLATE = """<!DOCTYPE html>
         }
         drawHeatmap();
       } else {
-        highlightSingleResidue(c.resY);
+        highlightSingleResidue(relIndexToResidue(c.resY));
       }
     });
 
@@ -3053,7 +3121,10 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       ctx.clearRect(0, 0, w, h);
 
-      const getY = function(val) { return padT + (1.0 - val / 100.0) * plotH; };
+      const getY = function(val) {
+        const clamped = Math.max(0, Math.min(100, val));
+        return padT + (1.0 - clamped / 100.0) * plotH;
+      };
       const getX = function(idx) { return n <= 1 ? padL + plotW / 2 : padL + (idx / (n - 1)) * plotW; };
 
       // Translucent confidence bands
@@ -3263,10 +3334,19 @@ HTML_TEMPLATE = """<!DOCTYPE html>
 
       AF_DATA.domains.forEach(function(d, idx) {
         const tr = document.createElement('tr');
-        tr.className = 'domain-row' + (idx === selectedDomainIdx ? ' selected-row' : '');
-        tr.title = 'Click to focus ' + d.domain_id + ' in 3D and PAE views';
+        const active = idx === selectedDomainIdx;
+        tr.className = 'domain-row' + (active ? ' selected-row' : '');
+        tr.tabIndex = 0;
+        tr.setAttribute('aria-selected', active ? 'true' : 'false');
+        tr.title = 'Click or press Enter to focus ' + d.domain_id + ' in 3D and PAE views';
         tr.addEventListener('click', function() {
           selectDomain(selectedDomainIdx === idx ? -1 : idx);
+        });
+        tr.addEventListener('keydown', function(e) {
+          if (e.key === 'Enter' || e.key === ' ') {
+            e.preventDefault();
+            selectDomain(selectedDomainIdx === idx ? -1 : idx);
+          }
         });
 
         const tdId = document.createElement('td');
@@ -3307,22 +3387,84 @@ HTML_TEMPLATE = """<!DOCTYPE html>
       });
     }
 
+    function plddtBadgeClass(score) {
+      if (score >= 90) return 'badge-plddt-high';
+      if (score >= 70) return 'badge-plddt-conf';
+      if (score >= 50) return 'badge-plddt-low';
+      return 'badge-plddt-vlow';
+    }
+
     /* Incremental live state update hook without resetting viewport/camera */
     window.applyDashboardState = function(nextData) {
-      if (!nextData || typeof nextData !== 'object') return;
+      if (!nextData || typeof nextData !== 'object' || Array.isArray(nextData)) return;
+      const prevOrigLen = Math.max(1, AF_DATA.pae_orig_length || AF_DATA.sequence_length || 1);
+      const wasFullPaeView = paeState.start <= 1 && paeState.end >= prevOrigLen;
       AF_DATA = Object.assign({}, AF_DATA, nextData);
-      if (typeof AF_DATA.global_plddt === 'number') {
-        document.getElementById('global-plddt-badge').textContent = 'Global pLDDT: ' + AF_DATA.global_plddt.toFixed(1);
+
+      if (typeof AF_DATA.global_plddt === 'number' && Number.isFinite(AF_DATA.global_plddt)) {
+        const badge = document.getElementById('global-plddt-badge');
+        if (badge) {
+          badge.textContent = 'Global pLDDT: ' + AF_DATA.global_plddt.toFixed(1);
+          badge.className = 'badge ' + plddtBadgeClass(AF_DATA.global_plddt);
+        }
       }
       if (AF_DATA.overall_pae_status) {
-        document.getElementById('architecture-badge').textContent = String(AF_DATA.overall_pae_status);
+        const archBadge = document.getElementById('architecture-badge');
+        if (archBadge) archBadge.textContent = String(AF_DATA.overall_pae_status);
       }
+      const dist = AF_DATA.plddt_analysis && AF_DATA.plddt_analysis.distribution;
+      if (dist) {
+        const metricPairs = [
+          ['metric-vhigh', dist.very_high_gt_90],
+          ['metric-conf', dist.confident_70_90],
+          ['metric-low', dist.low_50_70],
+          ['metric-vlow', dist.very_low_lt_50]
+        ];
+        metricPairs.forEach(function(pair) {
+          const el = document.getElementById(pair[0]);
+          if (el && pair[1] && typeof pair[1].percentage === 'number') {
+            el.textContent = pair[1].percentage.toFixed(1) + '%';
+          }
+        });
+      }
+
+      const domainCount = AF_DATA.domains ? AF_DATA.domains.length : 0;
+      if (selectedDomainIdx >= domainCount) {
+        selectedDomainIdx = -1;
+      }
+
+      const nextOrigLen = Math.max(1, AF_DATA.pae_orig_length || AF_DATA.sequence_length || 1);
+      if (wasFullPaeView) {
+        paeState.start = 1;
+        paeState.end = nextOrigLen;
+      } else {
+        paeState.start = Math.max(1, Math.min(nextOrigLen, paeState.start));
+        paeState.end = Math.max(paeState.start, Math.min(nextOrigLen, paeState.end));
+      }
+
       if (nextData.secondary_structure) {
         applySecondaryStructureToModel();
+        if (softwareProjState) {
+          const ssStr = AF_DATA.secondary_structure || '';
+          const resStart = AF_DATA.residue_start || 1;
+          softwareProjState.points.forEach(function(p) {
+            const idx = p.resi - resStart;
+            p.ss = (idx >= 0 && idx < ssStr.length) ? ssStr.charAt(idx) : 'c';
+          });
+          if (typeof softwareProjState.rebuildSpline === 'function') {
+            softwareProjState.rebuildSpline();
+          }
+        }
       }
+
       paeState.cachedKey = '';
       populateFocusSelector();
+      const focusSel = document.getElementById('focus-select');
+      if (focusSel) focusSel.value = selectedDomainIdx >= 0 ? String(selectedDomainIdx) : 'all';
       populateDomainsTable();
+      if (nextData.domains || nextData.secondary_structure) {
+        updateViewerStyle();
+      }
       drawHeatmap();
       drawPlddtChart();
     };
@@ -3415,19 +3557,19 @@ def _read_structure_and_ss(
     """Read 3D coordinates (preferring PDB) and extract secondary structure without unnecessary CIF reads."""
     pdb_text = ""
     if pdb_path is not None:
-        try:
-            pdb_text = pathlib.Path(pdb_path).read_text(encoding="utf-8", errors="ignore")
-        except FileNotFoundError:
-            pass
+        pdb_resolved = pathlib.Path(pdb_path)
+        if not pdb_resolved.is_file():
+            raise FileNotFoundError(f"PDB structure file not found: {pdb_resolved}")
+        pdb_text = pdb_resolved.read_text(encoding="utf-8-sig", errors="ignore")
 
     if pdb_text:
         cif_ss: Optional[str] = None
         if cif_path is not None:
-            try:
-                with pathlib.Path(cif_path).open("r", encoding="utf-8", errors="ignore") as f:
-                    cif_ss = _parse_cif_secondary_structure_lines(f, seq_len, residue_start)
-            except FileNotFoundError:
-                pass
+            cif_resolved = pathlib.Path(cif_path)
+            if not cif_resolved.is_file():
+                raise FileNotFoundError(f"mmCIF structure file not found: {cif_resolved}")
+            with cif_resolved.open("r", encoding="utf-8-sig", errors="ignore") as f:
+                cif_ss = _parse_cif_secondary_structure_lines(f, seq_len, residue_start)
         secondary_structure = cif_ss if cif_ss is not None else _compute_pdb_secondary_structure(
             pdb_text, seq_len, residue_start
         )
@@ -3435,10 +3577,10 @@ def _read_structure_and_ss(
 
     cif_text = ""
     if cif_path is not None:
-        try:
-            cif_text = pathlib.Path(cif_path).read_text(encoding="utf-8", errors="ignore")
-        except FileNotFoundError:
-            pass
+        cif_resolved = pathlib.Path(cif_path)
+        if not cif_resolved.is_file():
+            raise FileNotFoundError(f"mmCIF structure file not found: {cif_resolved}")
+        cif_text = cif_resolved.read_text(encoding="utf-8-sig", errors="ignore")
     if cif_text:
         return cif_text, "cif", extract_secondary_structure("", cif_text, seq_len, residue_start)
     return "", "pdb", "c" * max(0, seq_len)
@@ -3497,7 +3639,7 @@ def generate_dashboard(
     system_theme = detect_system_theme()
 
     prov_parts = [f"AFDB {entry_id}", f"UniProt {uniprot_acc}"]
-    if latest_version is not None:
+    if latest_version is not None and str(latest_version).strip():
         prov_parts.append(f"v{latest_version}")
     if created_date:
         prov_parts.append(f"Model {created_date}")
@@ -3506,6 +3648,15 @@ def generate_dashboard(
     domains_data = _build_domain_summaries(pae_res["detected_domains"], scores)
     raw_pae_matrix = pae_res.get("matrix") or []
     display_pae_matrix = _downsample_pae_matrix(raw_pae_matrix, max_dim=MAX_PAE_DISPLAY_DIM)
+    raw_max_pae = pae_res.get("max_pae_scale", DEFAULT_MAX_PAE)
+    max_pae_scale = (
+        float(raw_max_pae)
+        if isinstance(raw_max_pae, (int, float))
+        and not isinstance(raw_max_pae, bool)
+        and math.isfinite(raw_max_pae)
+        and raw_max_pae > 0
+        else DEFAULT_MAX_PAE
+    )
 
     data_payload = {
         "entry_id": entry_id,
@@ -3528,6 +3679,7 @@ def generate_dashboard(
         },
         "pae_matrix": display_pae_matrix,
         "pae_orig_length": len(raw_pae_matrix) if raw_pae_matrix else seq_len,
+        "max_pae_scale": max_pae_scale,
         "domains": domains_data,
         "inter_domain_flexibility": pae_res["inter_domain_flexibility"],
         "overall_pae_status": pae_res["overall_pae_status"]
@@ -3559,7 +3711,7 @@ def generate_dashboard(
     }
     html_content = _TEMPLATE_TOKEN_RE.sub(lambda m: replacements[m.group(0)], HTML_TEMPLATE)
 
-    output_html_path.write_text(html_content, encoding="utf-8")
+    _atomic_write_text(output_html_path, html_content)
     return output_html_path
 
 

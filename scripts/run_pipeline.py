@@ -9,12 +9,13 @@ analysis, and interactive Canvas UI dashboard generation in a single command.
 
 import argparse
 import json
+import math
 import pathlib
 import sys
 from typing import Any, Dict
 
 if __package__:
-    from .fetch_structure import fetch_alphafold_data
+    from .fetch_structure import VALID_FORMATS, _atomic_write_text, fetch_alphafold_data
     from .analyze_plddt import extract_plddt, analyze_plddt_scores
     from .analyze_pae import analyze_pae_matrix, make_unavailable_pae_result
     from .generate_dashboard import build_downstream_recommendation, generate_dashboard
@@ -22,7 +23,7 @@ else:
     script_dir = str(pathlib.Path(__file__).resolve().parent)
     if script_dir not in sys.path:
         sys.path.insert(0, script_dir)
-    from fetch_structure import fetch_alphafold_data
+    from fetch_structure import VALID_FORMATS, _atomic_write_text, fetch_alphafold_data
     from analyze_plddt import extract_plddt, analyze_plddt_scores
     from analyze_pae import analyze_pae_matrix, make_unavailable_pae_result
     from generate_dashboard import build_downstream_recommendation, generate_dashboard
@@ -48,8 +49,10 @@ def run_full_pipeline(
     """Execute full end-to-end AlphaFold database retrieval, analysis, and visualization."""
     if not str(output_dir).strip():
         raise ValueError("output_dir must be a non-empty directory path.")
-    if isinstance(timeout, bool) or timeout <= 0:
-        raise ValueError(f"timeout must be a positive integer, got {timeout!r}")
+    if file_format not in VALID_FORMATS:
+        raise ValueError(f"Unsupported file_format {file_format!r}. Expected one of: {', '.join(sorted(VALID_FORMATS))}.")
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"timeout must be a finite positive number, got {timeout!r}")
 
     output_dir = pathlib.Path(output_dir)
 
@@ -71,7 +74,7 @@ def run_full_pipeline(
     scores, meta = extract_plddt(plddt_source)
     plddt_res = analyze_plddt_scores(scores, meta)
 
-    if pae_path is not None and pae_path.exists():
+    if pae_path is not None and pae_path.is_file():
         pae_res = analyze_pae_matrix(pae_path)
     else:
         pae_res = make_unavailable_pae_result(len(scores))
@@ -234,9 +237,7 @@ def main():
         print_formatted_report(report)
 
         if args.json_out is not None:
-            json_out_path = pathlib.Path(args.json_out)
-            json_out_path.parent.mkdir(parents=True, exist_ok=True)
-            json_out_path.write_text(json.dumps(report, indent=2, allow_nan=False), encoding="utf-8")
+            _atomic_write_text(pathlib.Path(args.json_out), json.dumps(report, indent=2, allow_nan=False))
 
     except Exception as err:
         print(f"Error in pipeline: {err}", file=sys.stderr)

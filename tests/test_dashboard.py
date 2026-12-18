@@ -280,6 +280,141 @@ assert.deepStrictEqual(runCase({}, '?sse=/events'), ['https://trusted.example/ev
         self.assertNotIn("seg.start - 1", html_text)
         self.assertNotIn("seg.end - 1", html_text)
         self.assertIn("resolved.origin !== window.location.origin", html_text)
+        self.assertIn("focus-visible", html_text)
+        self.assertIn('role="img"', html_text)
+        self.assertIn("tr.tabIndex = 0;", html_text)
+        self.assertIn("aria-selected", html_text)
+
+    def test_explicit_missing_pdb_or_cif_fails_closed(self):
+        pdb_p = self.sample_dir / "AF-SYNTH01-F1-model_v4.pdb"
+        meta_p = self.sample_dir / "AF-SYNTH01-F1-metadata.json"
+        out_html = self.out_dir / "fail_closed.html"
+
+        with self.assertRaises(FileNotFoundError):
+            generate_dashboard(
+                pdb_path=pdb_p,
+                cif_path=self.out_dir / "nonexistent.cif",
+                metadata_path=meta_p,
+                pae_path=None,
+                output_html_path=out_html,
+            )
+
+        precomputed_plddt = {
+            "sequence_length": 2,
+            "mean_plddt": 90.0,
+            "median_plddt": 90.0,
+            "min_plddt": 90.0,
+            "max_plddt": 90.0,
+            "std_plddt": 0.0,
+            "distribution": {
+                "very_high_gt_90": {"count": 2, "percentage": 100.0},
+                "confident_70_90": {"count": 0, "percentage": 0.0},
+                "low_50_70": {"count": 0, "percentage": 0.0},
+                "very_low_lt_50": {"count": 0, "percentage": 0.0},
+                "total_structured_ge_70": {"count": 2, "percentage": 100.0},
+            },
+            "classification": "Well-Folded / Highly Structured",
+            "conclusion": "Well folded.",
+            "disordered_regions": [],
+            "short_flexible_loops": [],
+            "structured_blocks": [],
+            "warnings": [],
+            "per_residue_plddt": [90.0, 90.0],
+        }
+        with self.assertRaises(FileNotFoundError):
+            generate_dashboard(
+                pdb_path=self.out_dir / "nonexistent.pdb",
+                cif_path=None,
+                metadata_path=meta_p,
+                pae_path=None,
+                output_html_path=out_html,
+                plddt_res=precomputed_plddt,
+            )
+
+    def test_single_row_cif_secondary_structure_and_utf8_bom_pdb(self):
+        single_row_cif = (
+            "_struct_conf.conf_type_id HELX_P\n"
+            "_struct_conf.beg_auth_seq_id 3\n"
+            "_struct_conf.end_auth_seq_id 6\n"
+            "#\n"
+        )
+        self.assertEqual(extract_secondary_structure("", single_row_cif, seq_len=8, residue_start=1), "cchhhhcc")
+
+        bom_pdb = self.out_dir / "bom.pdb"
+        bom_pdb.write_bytes(
+            b"\xef\xbb\xbf"
+            + b"ATOM      1  CA  ALA A   1       1.000   2.000   3.000  1.00 92.00           C\n"
+        )
+        meta_p = self.out_dir / "bom-metadata.json"
+        meta_p.write_text(json.dumps([{"entryId": "AF-BOM1-F1", "plddtScores": [92.0]}]), encoding="utf-8")
+        out_html = self.out_dir / "bom.html"
+        generate_dashboard(pdb_path=bom_pdb, cif_path=None, metadata_path=meta_p, pae_path=None, output_html_path=out_html)
+        html_text = out_html.read_text(encoding="utf-8")
+        pdb_match = re.search(r'<script type="application/json" id="structure-pdb">(.*?)</script>', html_text, re.S)
+        self.assertIsNotNone(pdb_match)
+        embedded_pdb = json.loads(pdb_match.group(1))
+        self.assertTrue(embedded_pdb.startswith("ATOM  "))
+
+    def test_js_cif_fallback_coordinate_sync_and_live_state_updates(self):
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node not available")
+        pdb_p = self.sample_dir / "AF-SYNTH01-F1-model_v4.pdb"
+        meta_p = self.sample_dir / "AF-SYNTH01-F1-metadata.json"
+        out_html = self.out_dir / "js_runtime.html"
+        generate_dashboard(pdb_path=pdb_p, cif_path=None, metadata_path=meta_p, pae_path=None, output_html_path=out_html)
+        html_text = out_html.read_text(encoding="utf-8")
+
+        def extract_fn(name):
+            m = re.search(rf"function {name}\([^)]*\)\s*\{{.*?\n    \}}", html_text, re.S)
+            self.assertIsNotNone(m, f"Missing JS function {name}")
+            return m.group(0)
+
+        probe_js = "\n".join([
+            "const assert = require('assert');",
+            "let AF_DATA = { residue_start: 201, secondary_structure: 'hcs', domains: [{ domain_id: 'D1', start_res: 1, end_res: 2 }] };",
+            extract_fn("residueToRelIndex"),
+            extract_fn("relIndexToResidue"),
+            extract_fn("getDomainIndexForResidue"),
+            extract_fn("parseBackboneCoords"),
+            extract_fn("plddtBadgeClass"),
+            """
+// Coordinate-space parity when residue_start > 1
+assert.strictEqual(residueToRelIndex(201), 1);
+assert.strictEqual(relIndexToResidue(1), 201);
+assert.strictEqual(getDomainIndexForResidue(201), 0);
+assert.strictEqual(getDomainIndexForResidue(202), 0);
+assert.strictEqual(getDomainIndexForResidue(203), -1);
+
+// CIF fallback without group_PDB, using auth_* columns, and filtering altloc B
+const cif = [
+  'loop_',
+  '_atom_site.label_alt_id',
+  '_atom_site.auth_atom_id',
+  '_atom_site.auth_comp_id',
+  '_atom_site.auth_seq_id',
+  '_atom_site.Cartn_x',
+  '_atom_site.Cartn_y',
+  '_atom_site.Cartn_z',
+  '_atom_site.B_iso_or_equiv',
+  'A CA ALA 201 1.0 2.0 3.0 95.0',
+  'B CA ALA 201 9.0 9.0 9.0 10.0',
+  'A CB ALA 201 2.0 2.0 3.0 95.0',
+  'A CG ALA 201 5.0 2.0 3.0 95.0',
+].join('\\n');
+const pts = parseBackboneCoords(cif, 'cif');
+assert.strictEqual(pts.length, 1);
+assert.strictEqual(pts[0].resi, 201);
+assert.strictEqual(pts[0].x, 1.0);
+assert.strictEqual(pts[0].b, 95.0);
+assert.strictEqual(pts[0].ss, 'h');
+assert.strictEqual(pts[0].sc.x, 5.0);
+assert.strictEqual(plddtBadgeClass(95), 'badge-plddt-high');
+assert.strictEqual(plddtBadgeClass(40), 'badge-plddt-vlow');
+""",
+        ])
+        proc = subprocess.run([node_bin, "-e", probe_js], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
 
 
 if __name__ == "__main__":

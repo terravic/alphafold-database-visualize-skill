@@ -89,14 +89,14 @@ The agent displays the generated interactive dashboard in the Canvas pane. Non-t
 
 1. 3D Molecular Viewer (Top Left):
    - Rotate: Click and drag with the mouse.
-   - Zoom: Use the mouse scroll wheel.
-   - Color Modes: Switch between pLDDT confidence coloring (dark blue = very high, light blue = confident, yellow = low, orange = disordered), domain colors, secondary structure, or rainbow gradient.
-   - Styles: Choose cartoon ribbon, semi-transparent surface, sticks, or spheres.
-   - Auto-Spin: Click the Auto-Spin button for continuous rotation.
+   - Zoom: Use the mouse scroll wheel or the Zoom In / Zoom Out buttons.
+   - Color Modes: Switch between pLDDT confidence coloring (indigo = very high, teal = confident, amber = low, rose = very low / disordered), rigid domain colors, secondary structure, residue chemistry, or rainbow gradient.
+   - Styles: Choose cartoon ribbon, cartoon + sidechains, cartoon + surface, ball & stick, all-atom sticks, or VDW spheres.
+   - Spin: Click the Spin button for continuous rotation.
 
 2. 2D PAE Heatmap (Top Right):
-   - Move the mouse across the matrix to inspect alignment error between any two residues in Angstroms.
-   - Toggle the "Show Domain Boxes" checkbox to display color-coded bounding boxes around detected rigid domains.
+   - Move the mouse across the matrix to inspect alignment error between any two residues in Angstroms, drag to zoom, or click to inspect a residue.
+   - Toggle the "Domains" and "Grid" checkboxes to display color-coded bounding boxes and reference gridlines.
 
 3. Per-Residue pLDDT Plot (Bottom Left):
    - Hover over sequence positions to identify structured beta-sheets/alpha-helices versus flexible disordered loops.
@@ -187,6 +187,7 @@ python3 scripts/generate_dashboard.py   -m ./output/P00520/AF-P00520-F1-metadata
 ```
 alphafold-database-visualize-skill/
 ├── SKILL.md                                  # Skill specification and agent execution rules
+├── DESIGN.md                                 # Dashboard visual, theme, and visualization specification
 ├── README.md                                 # Project documentation and non-technical user guide
 ├── LICENSE                                   # Apache License, Version 2.0
 ├── requirements.txt                          # Dependency notes (zero third-party runtime dependencies)

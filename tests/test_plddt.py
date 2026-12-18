@@ -13,6 +13,7 @@ from analyze_plddt import (
     analyze_plddt_scores,
     extract_plddt,
     find_segments,
+    iter_cif_loop_rows,
     parse_plddt_from_cif,
     parse_plddt_from_pdb,
 )
@@ -140,6 +141,62 @@ class TestAnalyzePlddt(unittest.TestCase):
         ok = subprocess.run([sys.executable, script, meta_path, "--json-out", str(nested_out)], capture_output=True, text=True)
         self.assertEqual(ok.returncode, 0, ok.stderr)
         self.assertTrue(nested_out.is_file())
+
+    def test_extract_plddt_rejects_bool_and_null_in_json_scores(self):
+        for bad_scores in ([90.0, True], [90.0, None], [90.0, "bad"]):
+            with self.subTest(bad_scores=bad_scores):
+                p = self.tmp_dir / "bad_scores-metadata.json"
+                p.write_text(json.dumps([{"entryId": "AF-BAD1-F1", "plddtScores": bad_scores}]), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    extract_plddt(p)
+
+    def test_utf8_bom_pdb_and_cif_preserve_first_residue(self):
+        pdb_text = "ATOM      1  CA  ALA A   1       1.000   2.000   3.000  1.00 91.50           C\n"
+        pdb_path = self.tmp_dir / "bom.pdb"
+        pdb_path.write_bytes(b"\xef\xbb\xbf" + pdb_text.encode("utf-8"))
+        self.assertEqual(parse_plddt_from_pdb(pdb_path), [(1, "ALA", 91.5)])
+
+        cif_text = (
+            "loop_\n"
+            "_atom_site.group_PDB\n"
+            "_atom_site.label_atom_id\n"
+            "_atom_site.label_comp_id\n"
+            "_atom_site.label_seq_id\n"
+            "_atom_site.B_iso_or_equiv\n"
+            "ATOM CA ALA 1 92.5\n"
+        )
+        cif_path = self.tmp_dir / "bom.cif"
+        cif_path.write_bytes(b"\xef\xbb\xbf" + cif_text.encode("utf-8"))
+        self.assertEqual(parse_plddt_from_cif(cif_path), [(1, "ALA", 92.5)])
+
+    def test_companion_model_version_numeric_sort_prefers_v10_over_v4(self):
+        meta_path = self.tmp_dir / "AF-VTEST-F1-metadata.json"
+        meta_path.write_text(json.dumps([{"entryId": "AF-VTEST-F1"}]), encoding="utf-8")
+        (self.tmp_dir / "AF-VTEST-F1-model_v4.pdb").write_text(
+            "ATOM      1  CA  ALA A   1       1.000   2.000   3.000  1.00 50.00           C\n",
+            encoding="utf-8",
+        )
+        (self.tmp_dir / "AF-VTEST-F1-model_v10.pdb").write_text(
+            "ATOM      1  CA  ALA A   1       1.000   2.000   3.000  1.00 95.00           C\n",
+            encoding="utf-8",
+        )
+        scores, _ = extract_plddt(meta_path)
+        self.assertEqual(scores, [95.0])
+
+    def test_iter_cif_loop_rows_supports_single_row_key_value_block(self):
+        lines = [
+            "data_TEST",
+            "_struct_conf.conf_type_id HELX_P",
+            "_struct_conf.beg_label_seq_id 2",
+            "_struct_conf.end_label_seq_id 5",
+            "#",
+        ]
+        rows = list(iter_cif_loop_rows(lines, "_struct_conf."))
+        self.assertEqual(len(rows), 1)
+        cols, parts = rows[0]
+        self.assertEqual(parts[cols["_struct_conf.conf_type_id"]], "HELX_P")
+        self.assertEqual(parts[cols["_struct_conf.beg_label_seq_id"]], "2")
+        self.assertEqual(parts[cols["_struct_conf.end_label_seq_id"]], "5")
 
 
 if __name__ == "__main__":

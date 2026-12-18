@@ -94,6 +94,14 @@ class TestRunPipeline(unittest.TestCase):
         self.assertEqual(ok.returncode, 0, ok.stderr)
         self.assertTrue(nested_report.is_file())
 
+    def test_pipeline_rejects_invalid_file_format_and_non_finite_timeout(self):
+        with self.assertRaises(ValueError):
+            run_full_pipeline("SYNTH01", output_dir=self.out_dir, file_format="invalid", mock=True)
+        for bad_timeout in (float("nan"), float("inf"), True):
+            with self.subTest(bad_timeout=bad_timeout):
+                with self.assertRaises(ValueError):
+                    run_full_pipeline("SYNTH01", output_dir=self.out_dir, mock=True, timeout=bad_timeout)
+
 
 if __name__ == "__main__":
     unittest.main()

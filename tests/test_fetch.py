@@ -1,3 +1,4 @@
+import gzip
 import http.client
 import io
 import json
@@ -191,6 +192,65 @@ class TestFetchStructure(unittest.TestCase):
         self.assertTrue(nested_json.is_file())
         parsed = json.loads(nested_json.read_text(encoding="utf-8"))
         self.assertEqual(parsed["entry_id"], "AF-SYNTH01-F1")
+
+    def test_rejects_invalid_file_format_and_non_finite_timeout(self):
+        with self.assertRaises(ValueError):
+            fetch_alphafold_data("SYNTH01", output_dir=self.output_dir, file_format="invalid", mock=True)
+        for bad_timeout in (float("nan"), float("inf"), float("-inf"), True, "30"):
+            with self.subTest(bad_timeout=bad_timeout):
+                with self.assertRaises(ValueError):
+                    make_request("https://alphafold.ebi.ac.uk/api/prediction/P00520", timeout=bad_timeout)
+                with self.assertRaises(ValueError):
+                    fetch_alphafold_data("SYNTH01", output_dir=self.output_dir, mock=True, timeout=bad_timeout)
+
+    def test_make_request_retries_truncated_gzip_payload(self):
+        gz_headers = http.client.HTTPMessage()
+        gz_headers["Content-Encoding"] = "gzip"
+        valid_gz = gzip.compress(b"ok-gzip")
+        truncated_gz = valid_gz[:12]
+
+        class _GzResp:
+            def __init__(self, payload):
+                self._payload = payload
+                self.headers = gz_headers
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def read(self):
+                return self._payload
+
+        with mock.patch("urllib.request.urlopen", side_effect=[_GzResp(truncated_gz), _GzResp(valid_gz)]), \
+             mock.patch("time.sleep") as mocked_sleep:
+            data = make_request("https://alphafold.ebi.ac.uk/api/prediction/P00520", max_retries=2)
+            self.assertEqual(data, b"ok-gzip")
+            mocked_sleep.assert_called_once()
+
+    def test_parallel_live_download_leaves_no_partial_model_files_on_failure(self):
+        live_meta = [{
+            "entryId": "AF-LIVE01-F1",
+            "uniprotAccession": "LIVE01",
+            "gene": "LIVEG",
+            "cifUrl": "https://alphafold.ebi.ac.uk/files/live.cif",
+            "pdbUrl": "https://alphafold.ebi.ac.uk/files/live.pdb",
+            "paeDocUrl": None,
+        }]
+
+        def fake_request(url, timeout=30, max_retries=3):
+            if url.endswith(".cif"):
+                return b"data_LIVE01\n"
+            raise RuntimeError("simulated pdb download failure")
+
+        with mock.patch.object(fetch_structure, "_fetch_metadata_list", return_value=(live_meta, {})), \
+             mock.patch.object(fetch_structure, "make_request", side_effect=fake_request):
+            with self.assertRaises(RuntimeError):
+                fetch_alphafold_data("LIVE01", output_dir=self.output_dir, file_format="both", mock=False)
+            self.assertFalse((self.output_dir / "AF-LIVE01-F1-model.cif").exists())
+            self.assertFalse((self.output_dir / "AF-LIVE01-F1-model.pdb").exists())
+            self.assertEqual(list(self.output_dir.glob("*.tmp")), [])
 
 
 if __name__ == "__main__":

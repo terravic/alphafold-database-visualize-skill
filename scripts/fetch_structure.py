@@ -19,16 +19,19 @@ import os
 import pathlib
 import re
 import sys
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import zlib
 from typing import Any, Dict, List, Optional, Tuple
 
 AFDB_API_BASE = "https://alphafold.ebi.ac.uk/api/prediction"
 USER_AGENT = "AlphaFoldDatabaseVisualizeSkill/1.0 (Biological Agent Workflow; standard-python)"
 UNIPROT_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,20}$")
 SAFE_ENTRY_ID_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+VALID_FORMATS = frozenset({"cif", "pdb", "both"})
 RETRYABLE_HTTP_STATUSES = frozenset({429, 500, 502, 503, 504})
 RETRY_AFTER_STATUSES = frozenset({429, 503})
 
@@ -45,6 +48,33 @@ def _configure_stdio() -> None:
 
 def _is_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool)
+
+
+def _validate_timeout(timeout: Any) -> float:
+    if isinstance(timeout, bool) or not isinstance(timeout, (int, float)) or not math.isfinite(timeout) or timeout <= 0:
+        raise ValueError(f"timeout must be a finite positive number, got {timeout!r}")
+    return float(timeout)
+
+
+def _atomic_write_bytes(dest: pathlib.Path, data: bytes) -> None:
+    """Write bytes atomically via temp file + os.replace (safe on POSIX and Windows)."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+    tmp_path = pathlib.Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(str(tmp_path), str(dest))
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_text(dest: pathlib.Path, text: str) -> None:
+    _atomic_write_bytes(dest, text.encode("utf-8"))
 
 
 def _validate_uniprot_id(uniprot_id: str) -> str:
@@ -105,8 +135,7 @@ def make_request(url: str, timeout: int = 30, max_retries: int = 3) -> bytes:
     parsed = urllib.parse.urlparse(url)
     if parsed.scheme != "https" or not parsed.netloc:
         raise ValueError(f"Unsupported or unsafe URL (HTTPS required): {url!r}")
-    if isinstance(timeout, bool) or timeout <= 0:
-        raise ValueError(f"timeout must be a positive number, got {timeout!r}")
+    timeout = _validate_timeout(timeout)
     if not _is_int(max_retries) or max_retries < 1:
         raise ValueError(f"max_retries must be >= 1, got {max_retries!r}")
 
@@ -137,7 +166,7 @@ def make_request(url: str, timeout: int = 30, max_retries: int = 3) -> bytes:
                 raise RuntimeError(f"HTTP request failed with status {err.code}: {err.reason}") from err
             finally:
                 err.close()
-        except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError) as err:
+        except (urllib.error.URLError, TimeoutError, http.client.HTTPException, OSError, EOFError, zlib.error) as err:
             if attempt < max_retries - 1:
                 time.sleep(delay)
                 delay *= 2.0
@@ -148,7 +177,7 @@ def make_request(url: str, timeout: int = 30, max_retries: int = 3) -> bytes:
 
 def _resolve_mock_metadata_path(sample_dir: pathlib.Path, clean_id: str, raw_id: str) -> pathlib.Path:
     direct = sample_dir / f"AF-{clean_id}-F1-metadata.json"
-    if direct.exists():
+    if direct.is_file():
         return direct
     if sample_dir.is_dir():
         # Exact token match without glob wildcards to prevent glob injection
@@ -182,7 +211,7 @@ def load_mock_prediction(uniprot_id: str, sample_dir: Optional[pathlib.Path] = N
         ("pae", f"{entry_id}-predicted_aligned_error_v4.json"),
     ):
         artifact_path = sample_dir / filename
-        if artifact_path.exists():
+        if artifact_path.is_file():
             file_bytes[key] = artifact_path.read_bytes()
 
     return meta_data, file_bytes
@@ -231,8 +260,9 @@ def fetch_alphafold_data(
     clean_id = _validate_uniprot_id(uniprot_id)
     if not str(output_dir).strip():
         raise ValueError("output_dir must be a non-empty directory path.")
-    if isinstance(timeout, bool) or timeout <= 0:
-        raise ValueError(f"timeout must be a positive integer, got {timeout!r}")
+    if file_format not in VALID_FORMATS:
+        raise ValueError(f"Unsupported file_format {file_format!r}. Expected one of: {', '.join(sorted(VALID_FORMATS))}.")
+    timeout = _validate_timeout(timeout)
 
     output_dir = pathlib.Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -272,7 +302,7 @@ def fetch_alphafold_data(
         )
 
     metadata_path = _safe_output_path(output_dir, f"{entry_id}-metadata.json")
-    metadata_path.write_text(json.dumps(metadata_list, indent=2), encoding="utf-8")
+    _atomic_write_text(metadata_path, json.dumps(metadata_list, indent=2))
 
     downloaded_files: Dict[str, str] = {"metadata": str(metadata_path)}
     artifact_specs = [
@@ -294,7 +324,7 @@ def fetch_alphafold_data(
                 continue
             if key in mock_files:
                 dest = _safe_output_path(output_dir, filename)
-                dest.write_bytes(mock_files[key])
+                _atomic_write_bytes(dest, mock_files[key])
                 downloaded_files[key] = str(dest)
             elif missing_mock_warn:
                 warnings_list.append(missing_mock_warn)
@@ -310,17 +340,25 @@ def fetch_alphafold_data(
 
         if len(live_targets) == 1:
             key, dest, url = live_targets[0]
-            dest.write_bytes(make_request(url, timeout=timeout))
+            _atomic_write_bytes(dest, make_request(url, timeout=timeout))
             downloaded_files[key] = str(dest)
         elif len(live_targets) > 1:
+            downloaded_payloads: List[Tuple[str, pathlib.Path, bytes]] = []
             with concurrent.futures.ThreadPoolExecutor(max_workers=len(live_targets)) as pool:
                 futures = [
                     (key, dest, pool.submit(make_request, url, timeout=timeout))
                     for key, dest, url in live_targets
                 ]
-                for key, dest, future in futures:
-                    dest.write_bytes(future.result())
-                    downloaded_files[key] = str(dest)
+                try:
+                    for key, dest, future in futures:
+                        downloaded_payloads.append((key, dest, future.result()))
+                except BaseException:
+                    for _, _, fut in futures:
+                        fut.cancel()
+                    raise
+            for key, dest, payload in downloaded_payloads:
+                _atomic_write_bytes(dest, payload)
+                downloaded_files[key] = str(dest)
 
     return {
         "entry_id": entry_id,
@@ -346,7 +384,7 @@ def _print_fetch_summary(summary: Dict[str, Any]) -> None:
     print(f"Organism:           {summary['organism']}")
     print(f"Sequence Length:    {summary['sequence_length']} residues")
     global_metric = summary["global_metric_value"]
-    if isinstance(global_metric, (int, float)) and not isinstance(global_metric, bool):
+    if isinstance(global_metric, (int, float)) and not isinstance(global_metric, bool) and math.isfinite(global_metric):
         print(f"Global Mean pLDDT:  {global_metric:.2f}")
     print("-" * 72)
     print("Downloaded Files:")
@@ -393,9 +431,7 @@ def main():
         _print_fetch_summary(summary)
 
         if args.json_out is not None:
-            json_out_path = pathlib.Path(args.json_out)
-            json_out_path.parent.mkdir(parents=True, exist_ok=True)
-            json_out_path.write_text(json.dumps(summary, indent=2, allow_nan=False), encoding="utf-8")
+            _atomic_write_text(pathlib.Path(args.json_out), json.dumps(summary, indent=2, allow_nan=False))
 
     except Exception as err:
         print(f"Error: {err}", file=sys.stderr)

@@ -12,13 +12,16 @@ import argparse
 import itertools
 import json
 import math
+import os
 import pathlib
 import re
 import statistics
 import sys
+import tempfile
 from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 _CIF_TOKEN_RE = re.compile(r"""(?<!\S)(?:'([^']*)'|"([^"]*)"|(\S+))""")
+_MODEL_VERSION_RE = re.compile(r"-model_v(\d+)\.(?:pdb|cif)$", re.IGNORECASE)
 
 CLASSIFICATION_DISORDERED = "Highly Intrinsically Disordered"
 CLASSIFICATION_WELL_FOLDED = "Well-Folded / Highly Structured"
@@ -35,6 +38,23 @@ def _configure_stdio() -> None:
                 pass
 
 
+def _atomic_write_text(dest: pathlib.Path, text: str) -> None:
+    """Write UTF-8 text atomically via temp file + os.replace (safe on POSIX and Windows)."""
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dest.name}.", suffix=".tmp", dir=str(dest.parent))
+    tmp_path = pathlib.Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(text.encode("utf-8"))
+        os.replace(str(tmp_path), str(dest))
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def _tokenize_cif_row(line: str) -> List[str]:
     if "'" not in line and '"' not in line:
         return line.split()
@@ -45,25 +65,47 @@ def iter_cif_loop_rows(
     lines: Iterable[str],
     category_prefix: str,
 ) -> Iterator[Tuple[Dict[str, int], List[str]]]:
-    """Yield (col_index_map, tokens) for data rows inside mmCIF loops matching category_prefix."""
+    """Yield (col_index_map, tokens) for mmCIF loop tables or single-row key-value blocks matching category_prefix."""
+    in_loop = False
     in_category = False
     seen_data_row = False
     headers: List[str] = []
     col_indices: Dict[str, int] = {}
+    kv_headers: List[str] = []
+    kv_values: List[str] = []
 
     for line in lines:
         stripped = line.strip()
-        if stripped == "loop_" or stripped.startswith("loop_ "):
+        if stripped == "loop_" or stripped.startswith(("loop_ ", "loop_\t")):
+            if kv_headers:
+                yield {h: idx for idx, h in enumerate(kv_headers)}, kv_values
+                return
+            in_loop = True
             in_category = False
             seen_data_row = False
             headers = []
             col_indices = {}
             continue
         if stripped.startswith(category_prefix) and not seen_data_row:
-            in_category = True
-            headers.append(stripped.split()[0])
-            continue
+            parts = _tokenize_cif_row(stripped)
+            if in_loop:
+                in_category = True
+                headers.append(parts[0])
+                continue
+            if len(parts) >= 2:
+                kv_headers.append(parts[0])
+                kv_values.append(parts[1])
+                continue
+        if kv_headers:
+            yield {h: idx for idx, h in enumerate(kv_headers)}, kv_values
+            return
         if not in_category:
+            if (
+                not stripped
+                or stripped.startswith("#")
+                or stripped.startswith(("data_", "save_", "stop_", "global_"))
+            ):
+                in_loop = False
             continue
         if (
             not stripped
@@ -73,6 +115,7 @@ def iter_cif_loop_rows(
         ):
             if seen_data_row:
                 return
+            in_loop = False
             in_category = False
             headers = []
             col_indices = {}
@@ -85,6 +128,9 @@ def iter_cif_loop_rows(
         parts = _tokenize_cif_row(stripped)
         if len(parts) >= len(col_indices):
             yield col_indices, parts
+
+    if kv_headers:
+        yield {h: idx for idx, h in enumerate(kv_headers)}, kv_values
 
 
 def load_metadata_entry(metadata_path: pathlib.Path) -> Dict[str, Any]:
@@ -104,7 +150,7 @@ def parse_plddt_from_pdb(pdb_path: pathlib.Path) -> List[Tuple[int, str, float]]
     """Extract per-residue (residue_index, residue_name, plddt) from PDB ATOM CA records."""
     residues: List[Tuple[int, str, float]] = []
     seen_res = set()
-    with pdb_path.open("r", encoding="utf-8", errors="ignore") as f:
+    with pdb_path.open("r", encoding="utf-8-sig", errors="ignore") as f:
         for line in f:
             if not line.startswith("ATOM  "):
                 continue
@@ -137,7 +183,7 @@ def parse_plddt_from_cif(cif_path: pathlib.Path) -> List[Tuple[int, str, float]]
     comp_idx: Optional[int] = None
     b_idx: Optional[int] = None
 
-    with cif_path.open("r", encoding="utf-8", errors="ignore") as f:
+    with cif_path.open("r", encoding="utf-8-sig", errors="ignore") as f:
         for col_indices, parts in iter_cif_loop_rows(f, "_atom_site."):
             if col_indices is not cached_cols:
                 cached_cols = col_indices
@@ -169,6 +215,11 @@ def parse_plddt_from_cif(cif_path: pathlib.Path) -> List[Tuple[int, str, float]]
     return residues
 
 
+def _version_sort_key(path: pathlib.Path) -> Tuple[int, str]:
+    match = _MODEL_VERSION_RE.search(path.name)
+    return (int(match.group(1)) if match else -1, path.name)
+
+
 def _find_companion_structure_files(parent_dir: pathlib.Path, base_name: str) -> List[pathlib.Path]:
     """Return candidate companion PDB/CIF paths (including AFDB versioned *-model_vN files)."""
     safe_base = pathlib.Path(base_name).name
@@ -191,12 +242,12 @@ def _find_companion_structure_files(parent_dir: pathlib.Path, base_name: str) ->
     exact_pdb = parent_dir / f"{safe_base}-model.pdb"
     if exact_pdb.is_file():
         candidates.append(exact_pdb)
-    candidates.extend(sorted(versioned_pdb, reverse=True))
+    candidates.extend(sorted(versioned_pdb, key=_version_sort_key, reverse=True))
 
     exact_cif = parent_dir / f"{safe_base}-model.cif"
     if exact_cif.is_file():
         candidates.append(exact_cif)
-    candidates.extend(sorted(versioned_cif, reverse=True))
+    candidates.extend(sorted(versioned_cif, key=_version_sort_key, reverse=True))
     return candidates
 
 
@@ -212,7 +263,12 @@ def _extract_plddt_from_json(input_path: pathlib.Path) -> Tuple[List[float], Dic
 
     raw_scores = entry.get("plddtScores")
     if isinstance(raw_scores, list) and raw_scores:
-        return [float(x) for x in raw_scores], metadata
+        parsed_scores: List[float] = []
+        for x in raw_scores:
+            if isinstance(x, bool) or not isinstance(x, (int, float)) or not math.isfinite(x):
+                raise ValueError(f"Invalid pLDDT score in {input_path}: {x!r}")
+            parsed_scores.append(float(x))
+        return parsed_scores, metadata
 
     base_name = str(entry.get("entryId") or input_path.stem.replace("-metadata", ""))
     for cand in _find_companion_structure_files(input_path.parent, base_name):
@@ -450,9 +506,7 @@ def main():
         _print_plddt_report(analysis)
 
         if args.json_out is not None:
-            json_out_path = pathlib.Path(args.json_out)
-            json_out_path.parent.mkdir(parents=True, exist_ok=True)
-            json_out_path.write_text(json.dumps(analysis, indent=2, allow_nan=False), encoding="utf-8")
+            _atomic_write_text(pathlib.Path(args.json_out), json.dumps(analysis, indent=2, allow_nan=False))
 
     except Exception as err:
         print(f"Error: {err}", file=sys.stderr)

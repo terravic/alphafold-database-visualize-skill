@@ -131,6 +131,18 @@ class TestAnalyzePae(unittest.TestCase):
         self.assertEqual(ok.returncode, 0, ok.stderr)
         self.assertTrue(nested_out.is_file())
 
+    def test_rejects_missing_distance_in_triplet_list_and_non_positive_max_pae(self):
+        with self.assertRaises(ValueError):
+            parse_flattened_pae_list([{"residue1": 1, "residue2": 1}])
+
+        for bad_max in (0, -5.0, False):
+            with self.subTest(bad_max=bad_max):
+                pae_path = self.tmp_dir / f"bad_max_{bad_max}.json"
+                payload = [{"predicted_aligned_error": [[0.5, 2.0], [2.0, 0.5]], "max_predicted_aligned_error": bad_max}]
+                pae_path.write_text(json.dumps(payload), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    parse_pae_file(pae_path)
+
 
 if __name__ == "__main__":
     unittest.main()
